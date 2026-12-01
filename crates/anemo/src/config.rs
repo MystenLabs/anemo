@@ -2,6 +2,7 @@ use crate::{
     crypto::{CertVerifier, ExpectedCertVerifier, PROBE_SERVER_NAME},
     AuthPrivateKey, PeerId, Result,
 };
+use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair};
 use pkcs8::EncodePrivateKey;
 use quinn::VarInt;
 use rcgen::{CertificateParams, KeyPair};
@@ -528,6 +529,32 @@ impl ResolvesServerCert for ServerCertResolver {
     }
 }
 
+/// rcgen 0.14 can't load an ML-DSA key (`from_der_and_sign_algo` panics on it), so it signs the
+/// cert through ours.
+struct PqKeyPair(PqdsaKeyPair, &'static rcgen::SignatureAlgorithm);
+
+impl rcgen::PublicKeyData for PqKeyPair {
+    fn der_bytes(&self) -> &[u8] {
+        self.0.public_key().as_ref()
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        self.1
+    }
+}
+
+impl rcgen::SigningKey for PqKeyPair {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        let mut signature = vec![0; self.0.algorithm().signature_len()];
+        let len = self
+            .0
+            .sign(message, &mut signature)
+            .map_err(|_| rcgen::Error::RingUnspecified)?;
+        signature.truncate(len);
+        Ok(signature)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct EndpointConfigBuilder {
     /// Ed25519 Private Key
@@ -732,13 +759,23 @@ impl EndpointConfigBuilder {
                 let cert = Self::endorsed_cert(private_key, &keypair, server_name);
                 (cert, key_der)
             }
+            AuthPrivateKey::MlDsa44(seed) => {
+                let keypair = PqKeyPair(
+                    crate::crypto::ml_dsa_44_keypair(seed),
+                    &rcgen::PKCS_ML_DSA_44,
+                );
+                let pkcs8 = keypair.0.to_pkcs8v1().unwrap();
+                let key_der = PrivateKeyDer::Pkcs8(pkcs8.as_ref().to_vec().into());
+                let cert = Self::endorsed_cert(private_key, &keypair, server_name);
+                (cert, key_der)
+            }
         }
     }
 
     /// Self-signed cert for `keypair` that carries the Ed25519 key's signature over it.
     fn endorsed_cert(
         private_key: &[u8; 32],
-        keypair: &KeyPair,
+        keypair: &impl rcgen::SigningKey,
         server_name: &str,
     ) -> CertificateDer<'static> {
         let mut params = CertificateParams::new(vec![server_name.to_owned()]).unwrap();
@@ -746,7 +783,7 @@ impl EndpointConfigBuilder {
             .custom_extensions
             .push(rcgen::CustomExtension::from_oid_content(
                 crate::crypto::IDENTITY_OID,
-                crate::crypto::identity_extension(private_key, &keypair.public_key_der()),
+                crate::crypto::identity_extension(private_key, &keypair.subject_public_key_info()),
             ));
         params.self_signed(keypair).unwrap().der().to_owned()
     }
@@ -948,6 +985,7 @@ impl EndpointConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::PublicKeyData;
     use rustls::crypto::CryptoProvider;
     use rustls::pki_types::ServerName;
     use rustls::{HandshakeKind, NamedGroup};
@@ -981,7 +1019,7 @@ mod tests {
     type Scheme = fn([u8; 32]) -> AuthPrivateKey;
 
     /// Every scheme a separate key can be of.
-    const SCHEMES: [Scheme; 1] = [AuthPrivateKey::Ed25519];
+    const SCHEMES: [Scheme; 2] = [AuthPrivateKey::Ed25519, AuthPrivateKey::MlDsa44];
 
     impl Node {
         fn new() -> Self {
@@ -1305,6 +1343,38 @@ mod tests {
         );
     }
 
+    /// A `PeerIdKey` node lists Ed25519 only, like a peer from before ML-DSA-44. A key of that
+    /// scheme is not shown to it, so both sides end up on the certs of their PeerId keys
+    /// whoever dials.
+    #[test]
+    fn peer_that_does_not_list_ml_dsa_44_gets_the_peer_id_cert() {
+        let node = Node::with_scheme(AuthPrivateKey::MlDsa44);
+        let peer_id_key = Node {
+            auth_private_key: None,
+            authentication: Authentication::PeerIdKey,
+            ..Node::new()
+        };
+        assert_eq!(
+            ServerCertVerifier::supported_verify_schemes(&*verifier(peer_id_key.authentication)),
+            [SignatureScheme::ED25519]
+        );
+        let provider = crypto_provider(Hybrid);
+
+        let [server_seen, client_seen] = identities(
+            &peer_id_key.client(provider.clone()),
+            &node.server(provider.clone()),
+        );
+        assert_eq!(server_seen, node.peer_id_identity());
+        assert_eq!(client_seen, peer_id_key.peer_id_identity());
+
+        let [server_seen, client_seen] = identities(
+            &node.client(provider.clone()),
+            &peer_id_key.server(provider),
+        );
+        assert_eq!(server_seen, peer_id_key.peer_id_identity());
+        assert_eq!(client_seen, node.peer_id_identity());
+    }
+
     fn ed25519_keypair(seed: [u8; 32]) -> KeyPair {
         let pkcs8 = ed25519::KeypairBytes {
             secret_key: seed,
@@ -1316,9 +1386,16 @@ mod tests {
         KeyPair::from_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519).unwrap()
     }
 
+    fn ml_dsa_44_keypair(seed: [u8; 32]) -> PqKeyPair {
+        PqKeyPair(
+            crate::crypto::ml_dsa_44_keypair(&seed),
+            &rcgen::PKCS_ML_DSA_44,
+        )
+    }
+
     /// A cert self-signed by `key`, with each of `extensions` as an identity extension.
     fn cert_with(
-        key: &KeyPair,
+        key: &impl rcgen::SigningKey,
         extensions: impl IntoIterator<Item = Vec<u8>>,
     ) -> CertificateDer<'static> {
         let mut params = CertificateParams::new(vec![SERVER_NAME.to_owned()]).unwrap();
@@ -1332,13 +1409,13 @@ mod tests {
 
     /// What a peer reads from that cert.
     fn identity_with(
-        key: &KeyPair,
+        key: &impl rcgen::SigningKey,
         extension: Option<Vec<u8>>,
     ) -> Result<(PeerId, Option<crate::AuthPublicKey>), rustls::Error> {
         crate::crypto::peer_identity_from_certificate(&cert_with(key, extension))
     }
 
-    fn cert_cannot_claim_another_peer_id(keypair: fn([u8; 32]) -> KeyPair) {
+    fn cert_cannot_claim_another_peer_id<K: rcgen::SigningKey>(keypair: fn([u8; 32]) -> K) {
         let (victim, attacker) = ([1; 32], [2; 32]);
         let (victim_key, attacker_key) = (keypair([3; 32]), keypair([4; 32]));
         let identity = |extension| identity_with(&attacker_key, extension);
@@ -1349,14 +1426,14 @@ mod tests {
         };
         let extension = crate::crypto::identity_extension;
 
-        let honest = extension(&attacker, &attacker_key.public_key_der());
+        let honest = extension(&attacker, &attacker_key.subject_public_key_info());
         // The victim's own extension, which signs for the victim's key, not this one.
-        let replayed = extension(&victim, &victim_key.public_key_der());
+        let replayed = extension(&victim, &victim_key.subject_public_key_info());
         // The attacker's signature with the victim's Ed25519 key swapped in.
         let mut forged = honest.clone();
         forged[2..34].copy_from_slice(&replayed[2..34]);
         // A signature over the bare key, which would not say what scheme the key is for.
-        let schemeless = extension(&attacker, attacker_key.public_key_raw());
+        let schemeless = extension(&attacker, attacker_key.der_bytes());
         let truncated = honest[..honest.len() - 1].to_vec();
 
         let attacker_peer_id = Node {
@@ -1388,6 +1465,7 @@ mod tests {
     #[test]
     fn separate_key_cert_cannot_claim_another_peer_id() {
         cert_cannot_claim_another_peer_id(ed25519_keypair);
+        cert_cannot_claim_another_peer_id(ml_dsa_44_keypair);
     }
 
     /// Without the extension a cert stands for its own key, which has to be an Ed25519 one.
@@ -1395,11 +1473,12 @@ mod tests {
     fn cert_without_the_extension_is_for_its_own_key() {
         let ed25519 = ed25519_keypair([3; 32]);
         let (peer_id, auth_public_key) = identity_with(&ed25519, None).unwrap();
-        assert_eq!(peer_id.0, ed25519.public_key_raw());
+        assert_eq!(peer_id.0, ed25519.der_bytes());
         assert_eq!(auth_public_key, None);
 
         let p256 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert!(identity_with(&p256, None).is_err());
+        assert!(identity_with(&ml_dsa_44_keypair([3; 32]), None).is_err());
     }
 
     #[test]
@@ -1421,7 +1500,8 @@ mod tests {
     #[test]
     fn separate_key_of_an_unknown_scheme_is_refused() {
         let p256 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let extension = crate::crypto::identity_extension(&[1; 32], &p256.public_key_der());
+        let extension =
+            crate::crypto::identity_extension(&[1; 32], &p256.subject_public_key_info());
 
         assert!(identity_with(&p256, Some(extension)).is_err());
     }
@@ -1451,6 +1531,10 @@ mod tests {
         assert_eq!(
             digest(AuthPrivateKey::Ed25519([9; 32])),
             "fc5ad8c17c62790636b70c0cdd5da1db286ed1f0788271c84f590353e6b4363c"
+        );
+        assert_eq!(
+            digest(AuthPrivateKey::MlDsa44([9; 32])),
+            "457a76248b779277b810d4fd51158909fc59dab360c893bb14e1fa570a8b8e8d"
         );
     }
 

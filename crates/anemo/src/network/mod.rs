@@ -100,7 +100,8 @@ impl Builder {
     ///
     /// A node shows the certificate of this key to peers that list its scheme. Every peer lists
     /// Ed25519, and one from before this reads the key of an Ed25519 certificate as the `PeerId`,
-    /// so it takes a node with an Ed25519 key here for another peer.
+    /// so it takes a node with an Ed25519 key here for another peer. An ML-DSA-44 key only goes
+    /// to peers that list ML-DSA-44, and the rest keep getting the Ed25519 certificate.
     ///
     /// Guard it like the Ed25519 key. The signature that ties the two keys together is public
     /// and does not expire, so this key alone is enough to connect as this node to peers that

@@ -1,6 +1,12 @@
-use crate::{error::AsStdError, PeerId};
+use crate::{
+    config::Authentication,
+    error::AsStdError,
+    types::{AuthPrivateKey, AuthPublicKey},
+    PeerId,
+};
 
 use anyhow::anyhow;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _, UnparsedPublicKey, ED25519};
 use quinn::crypto::{CryptoError, HmacKey};
 use rustls::client::danger::ServerCertVerified;
 use rustls::client::danger::ServerCertVerifier;
@@ -21,6 +27,14 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
     mapping: &[(rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS)],
 };
 
+/// id-Ed25519
+const ED25519_OID: &str = "1.3.101.112";
+
+// TODO: placeholder under the documentation arc (RFC 5612), needs an OID we own before it ships.
+pub(crate) const IDENTITY_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 32473, 1];
+
+const IDENTITY_CONTEXT: &[u8] = b"anemo-peer-identity:";
+
 /// Dedicated TLS server-name (SNI) used to mark probe connections.
 ///
 /// A probe verifies that an address is reachable and that the server's cryptographic identity
@@ -31,6 +45,26 @@ pub(crate) const PROBE_SERVER_NAME: &str = "anemo-probe";
 #[derive(Clone, Debug)]
 pub(crate) struct CertVerifier {
     pub(crate) server_names: Vec<String>,
+    pub(crate) authentication: Authentication,
+}
+
+impl CertVerifier {
+    /// A cert has to stand for a PeerId before the handshake goes on, so a bad identity
+    /// extension fails here and not on a connection that is already set up.
+    ///
+    /// `PeerIdKey` is the rollback, so a cert for a separate key must not get through there,
+    /// even from a peer that shows one without being asked.
+    fn check_authentication(&self, end_entity: &CertificateDer) -> Result<(), rustls::Error> {
+        let (_, auth_public_key) = peer_identity_from_certificate(end_entity)?;
+        if self.authentication == Authentication::PeerIdKey && auth_public_key.is_some() {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(AsStdError::from(
+                    anyhow!("invalid peer certificate: not for the PeerId key"),
+                )))),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A `ClientCertVerifier` that will ensure that every client provides a valid, expected
@@ -107,6 +141,7 @@ impl ClientCertVerifier for CertVerifier {
                 None,
             )
             .map_err(pki_error)?;
+        self.check_authentication(end_entity)?;
 
         // Ensure the cert is valid for the network name
         let subject_name_refs = self
@@ -190,6 +225,7 @@ impl ServerCertVerifier for CertVerifier {
                 None,
             )
             .map_err(pki_error)?;
+        self.check_authentication(end_entity)?;
 
         verified_cert
             .end_entity()
@@ -353,11 +389,27 @@ fn pki_error(error: webpki::Error) -> rustls::Error {
 pub(crate) fn peer_id_from_certificate(
     certificate: &CertificateDer,
 ) -> Result<PeerId, rustls::Error> {
+    peer_identity_from_certificate(certificate).map(|(peer_id, _)| peer_id)
+}
+
+/// The PeerId a cert stands for, plus the cert's own key if that is a separate one.
+pub(crate) fn peer_identity_from_certificate(
+    certificate: &CertificateDer,
+) -> Result<(PeerId, Option<AuthPublicKey>), rustls::Error> {
     use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 
-    let cert = X509Certificate::from_der(certificate.as_ref())
-        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    let spki = cert.1.public_key();
+    let bad_encoding = rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding);
+    let Ok((&[], cert)) = X509Certificate::from_der(certificate.as_ref()) else {
+        return Err(bad_encoding);
+    };
+    let oid = x509_parser::asn1_rs::Oid::from(IDENTITY_OID).unwrap();
+    match cert.get_extension_unique(&oid) {
+        Ok(Some(extension)) => return separate_key_identity(&cert, extension.value),
+        Ok(None) => {}
+        Err(_) => return Err(invalid_identity("more than one identity extension")),
+    }
+
+    let spki = cert.public_key();
     let public_key_bytes =
         <ed25519::pkcs8::PublicKeyBytes as pkcs8::DecodePublicKey>::from_public_key_der(spki.raw)
             .map_err(|e| {
@@ -368,7 +420,92 @@ pub(crate) fn peer_id_from_certificate(
 
     let peer_id = PeerId(public_key_bytes.to_bytes());
 
-    Ok(peer_id)
+    Ok((peer_id, None))
+}
+
+fn invalid_identity(why: &str) -> rustls::Error {
+    rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+        Arc::new(AsStdError::from(anyhow!("invalid identity: {why}"))),
+    )))
+}
+
+/// A cert with the identity extension is for a separate key, and its PeerId is the Ed25519 key
+/// that signed for the cert's key there. Without this check a cert could claim any PeerId.
+fn separate_key_identity(
+    cert: &x509_parser::certificate::X509Certificate,
+    extension: &[u8],
+) -> Result<(PeerId, Option<AuthPublicKey>), rustls::Error> {
+    let [0x04, 96, endorsement @ ..] = extension else {
+        return Err(invalid_identity("malformed identity extension"));
+    };
+    if endorsement.len() != 96 {
+        return Err(invalid_identity("malformed identity extension"));
+    }
+    let (ed25519_public_key, signature) = endorsement.split_at(32);
+
+    UnparsedPublicKey::new(&ED25519, ed25519_public_key)
+        .verify(&endorsed_message(cert.public_key().raw), signature)
+        .map_err(|_| invalid_identity("bad ed25519 signature over the certificate's key"))?;
+
+    let auth_public_key = AuthPublicKey::from_spki(cert.public_key())
+        .ok_or_else(|| invalid_identity("unsupported key scheme"))?;
+
+    Ok((
+        PeerId(ed25519_public_key.try_into().unwrap()),
+        Some(auth_public_key),
+    ))
+}
+
+/// What the cert of a separate key carries so a peer still learns our PeerId: the Ed25519 public
+/// key and its signature over the cert's key, as one DER OCTET STRING.
+pub(crate) fn identity_extension(private_key: &[u8; 32], spki: &[u8]) -> Vec<u8> {
+    let ed25519 = Ed25519KeyPair::from_seed_unchecked(private_key).unwrap();
+
+    let mut extension = vec![0x04, 96];
+    extension.extend_from_slice(ed25519.public_key().as_ref());
+    extension.extend_from_slice(ed25519.sign(&endorsed_message(spki)).as_ref());
+    extension
+}
+
+/// The signature is over the SubjectPublicKeyInfo and not the bare key, so it also names the
+/// scheme the key is for.
+fn endorsed_message(spki: &[u8]) -> Vec<u8> {
+    [IDENTITY_CONTEXT, spki].concat()
+}
+
+impl AuthPrivateKey {
+    /// The public key that peers record in
+    /// [`PeerInfo::auth_public_key`](crate::types::PeerInfo::auth_public_key).
+    pub fn public_key(&self) -> AuthPublicKey {
+        match self {
+            Self::Ed25519(private_key) => {
+                let keypair = Ed25519KeyPair::from_seed_unchecked(private_key).unwrap();
+                AuthPublicKey::Ed25519(keypair.public_key().as_ref().try_into().unwrap())
+            }
+        }
+    }
+
+    /// What a peer has to list in the handshake to be shown this key's cert.
+    pub(crate) fn scheme(&self) -> rustls::SignatureScheme {
+        match self {
+            Self::Ed25519(_) => rustls::SignatureScheme::ED25519,
+        }
+    }
+}
+
+impl AuthPublicKey {
+    /// The key of a cert, if it is of a scheme we take for a separate key.
+    fn from_spki(spki: &x509_parser::x509::SubjectPublicKeyInfo) -> Option<Self> {
+        // As strict as the PeerId path: no parameters and no unused bits.
+        if spki.algorithm.parameters.is_some() || spki.subject_public_key.unused_bits != 0 {
+            return None;
+        }
+        let key = spki.subject_public_key.data.as_ref();
+        match spki.algorithm.algorithm.to_id_string().as_str() {
+            ED25519_OID => Some(Self::Ed25519(key.try_into().ok()?)),
+            _ => None,
+        }
+    }
 }
 
 /// quinn-proto only implements [`HmacKey`] for ring's key if both backends are on, so wrap ours.
@@ -434,5 +571,42 @@ mod tests {
             token[0] ^= 1;
             assert!(key.verify(connection_id, &token).is_err());
         }
+    }
+
+    /// Peers record this key, so what a private key gives can't change between releases.
+    #[test]
+    fn auth_public_key_is_stable() {
+        let AuthPublicKey::Ed25519(public_key) = AuthPrivateKey::Ed25519([9; 32]).public_key();
+        assert_eq!(
+            hex::encode(public_key),
+            "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618"
+        );
+    }
+
+    /// A separate key is read as strictly as a PeerId key: nothing next to the algorithm and no
+    /// unused bits in the key.
+    #[test]
+    fn separate_key_has_to_be_plainly_encoded() {
+        use x509_parser::{prelude::FromDer, x509::SubjectPublicKeyInfo};
+
+        let key = |spki: &[u8]| {
+            AuthPublicKey::from_spki(&SubjectPublicKeyInfo::from_der(spki).unwrap().1)
+        };
+        let spki = |head: &[u8]| [head, &[6; 32]].concat();
+
+        let plain = spki(&[
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0,
+        ]);
+        assert_eq!(key(&plain), Some(AuthPublicKey::Ed25519([6; 32])));
+
+        // A NULL after the algorithm.
+        let parameters = spki(&[
+            0x30, 0x2c, 0x30, 0x07, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x05, 0x00, 0x03, 0x21, 0,
+        ]);
+        assert_eq!(key(&parameters), None);
+
+        let mut unused_bits = plain;
+        unused_bits[11] = 1;
+        assert_eq!(key(&unused_bits), None);
     }
 }

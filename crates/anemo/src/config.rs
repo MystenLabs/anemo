@@ -1,13 +1,17 @@
 use crate::{
     crypto::{CertVerifier, ExpectedCertVerifier, PROBE_SERVER_NAME},
-    PeerId, Result,
+    AuthPrivateKey, PeerId, Result,
 };
 use pkcs8::EncodePrivateKey;
 use quinn::VarInt;
 use rcgen::{CertificateParams, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
+use rustls::client::ResolvesClientCert;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
+use rustls::server::{ClientHello, ResolvesServerCert, ResolvesServerCertUsingSni};
+use rustls::sign::CertifiedKey;
+use rustls::SignatureScheme;
 use serde::{Deserialize, Serialize};
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
@@ -25,6 +29,12 @@ pub struct Config {
     /// If unspecified, this will default to [`KeyExchange::Hybrid`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_exchange: Option<KeyExchange>,
+
+    /// Certificates to authenticate with, see [`Authentication`].
+    ///
+    /// If unspecified, this will default to [`Authentication::SeparateKey`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<Authentication>,
 
     /// Size of the internal `ConnectionManager`s mailbox.
     ///
@@ -443,6 +453,22 @@ pub enum KeyExchange {
     Classical,
 }
 
+/// Certificates a node authenticates with in the TLS handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Authentication {
+    /// Take the certificate of a separate key from peers, and show ours to peers that list its
+    /// scheme if this node has an `auth_private_key`. The certificate of the `PeerId` key with
+    /// the rest.
+    #[default]
+    SeparateKey,
+    /// What anemo did before: the certificate of the `PeerId` key only, even with an
+    /// `auth_private_key`, and nothing else from peers. This is to roll back. A recorded key
+    /// still has to be shown, so those peers can't connect in this mode.
+    PeerIdKey,
+}
+
 /// The aws-lc-rs default groups change with rustls' `prefer-post-quantum` feature, so set ours.
 fn crypto_provider(key_exchange: KeyExchange) -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
@@ -456,6 +482,50 @@ fn crypto_provider(key_exchange: KeyExchange) -> Arc<rustls::crypto::CryptoProvi
     let mut provider = default_provider();
     provider.kx_groups = groups;
     Arc::new(provider)
+}
+
+/// Our certs for one server name. Both stand for the same PeerId. The one for a separate key
+/// needs an `auth_private_key` and is left out with [`Authentication::PeerIdKey`].
+#[derive(Clone, Debug)]
+pub(crate) struct CertifiedKeys {
+    peer_id: Arc<CertifiedKey>,
+    /// With the scheme a peer has to list to be shown this cert. A peer that does not list it
+    /// would fail on the cert, so it keeps getting the one above.
+    auth: Option<(SignatureScheme, Arc<CertifiedKey>)>,
+}
+
+impl ResolvesClientCert for CertifiedKeys {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(match &self.auth {
+            Some((scheme, auth)) if sigschemes.contains(scheme) => auth.clone(),
+            _ => self.peer_id.clone(),
+        })
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+struct ServerCertResolver {
+    peer_id: ResolvesServerCertUsingSni,
+    auth: Option<(SignatureScheme, ResolvesServerCertUsingSni)>,
+}
+
+impl ResolvesServerCert for ServerCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        match &self.auth {
+            Some((scheme, auth)) if client_hello.signature_schemes().contains(scheme) => {
+                auth.resolve(client_hello)
+            }
+            _ => self.peer_id.resolve(client_hello),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -476,6 +546,11 @@ pub(crate) struct EndpointConfigBuilder {
     pub transport_config: Option<quinn::TransportConfig>,
 
     pub key_exchange: Option<KeyExchange>,
+
+    pub authentication: Option<Authentication>,
+
+    /// Private Key to authenticate with, if not the Ed25519 one
+    pub auth_private_key: Option<AuthPrivateKey>,
 }
 
 impl EndpointConfigBuilder {
@@ -485,6 +560,11 @@ impl EndpointConfigBuilder {
 
     pub fn key_exchange(mut self, key_exchange: KeyExchange) -> Self {
         self.key_exchange = Some(key_exchange);
+        self
+    }
+
+    pub fn authentication(mut self, authentication: Authentication) -> Self {
+        self.authentication = Some(authentication);
         self
     }
 
@@ -505,6 +585,11 @@ impl EndpointConfigBuilder {
 
     pub fn private_key(mut self, private_key: [u8; 32]) -> Self {
         self.private_key = Some(private_key);
+        self
+    }
+
+    pub fn auth_private_key(mut self, auth_private_key: Option<AuthPrivateKey>) -> Self {
+        self.auth_private_key = auth_private_key;
         self
     }
 
@@ -530,17 +615,25 @@ impl EndpointConfigBuilder {
         let primary_server_name = self.server_name.unwrap();
         let transport_config = Arc::new(self.transport_config.unwrap_or_default());
         let crypto_provider = crypto_provider(self.key_exchange.unwrap_or_default());
+        let authentication = self.authentication.unwrap_or_default();
+        let auth_private_key = self
+            .auth_private_key
+            .filter(|_| authentication == Authentication::SeparateKey);
 
         let cert_verifier = Arc::new(CertVerifier {
             server_names: vec![primary_server_name.clone()],
+            authentication,
         });
-        let (primary_certificate, pkcs8_der) = Self::generate_cert(&keypair, &primary_server_name);
+        let certified_keys = |server_name: &str| {
+            let auth_private_key = auth_private_key.as_ref();
+            Self::certified_keys(&keypair, auth_private_key, server_name, &crypto_provider)
+        };
+        let primary_certs = Arc::new(certified_keys(&primary_server_name)?);
 
         // Client only uses the primary `server_name` when initiating outbound connections
-        // so only needs the primary certificate.
+        // so only needs the primary certificates.
         let client_config = Self::client_config(
-            primary_certificate.clone(),
-            pkcs8_der.clone_key(),
+            primary_certs.clone(),
             cert_verifier.clone(),
             transport_config.clone(),
             crypto_provider.clone(),
@@ -549,47 +642,49 @@ impl EndpointConfigBuilder {
         // Always register a dedicated probe certificate/server-name in the cert resolver so any node
         // can be probed (the client selects it via SNI). It is intentionally not added to the
         // client-cert verifier: probing clients still authenticate with their primary certificate.
-        let (probe_certificate, _) = Self::generate_cert(&keypair, PROBE_SERVER_NAME);
-        let probe_cert_entry = (PROBE_SERVER_NAME.to_owned(), probe_certificate);
+        let probe_cert_entry = (
+            PROBE_SERVER_NAME.to_owned(),
+            certified_keys(PROBE_SERVER_NAME)?,
+        );
+        let primary_cert_entry = (
+            primary_server_name.clone(),
+            CertifiedKeys::clone(&primary_certs),
+        );
 
         let alternate_server_name = self.alternate_server_name;
         let server_config = match alternate_server_name {
             Some(alternate_server_name) => {
-                let (alternate_certificate, _) =
-                    Self::generate_cert(&keypair, &alternate_server_name);
+                let alternate_certs = certified_keys(&alternate_server_name)?;
                 let cert_verifier = Arc::new(CertVerifier {
                     server_names: vec![primary_server_name.clone(), alternate_server_name.clone()],
+                    authentication,
                 });
                 Self::server_config(
                     vec![
-                        (primary_server_name.clone(), primary_certificate.clone()),
-                        (alternate_server_name, alternate_certificate),
+                        primary_cert_entry,
+                        (alternate_server_name, alternate_certs),
                         probe_cert_entry,
                     ],
-                    pkcs8_der.clone_key(),
                     cert_verifier,
                     transport_config.clone(),
                     crypto_provider.clone(),
                 )
             }
             _ => Self::server_config(
-                vec![
-                    (primary_server_name.clone(), primary_certificate.clone()),
-                    probe_cert_entry,
-                ],
-                pkcs8_der.clone_key(),
+                vec![primary_cert_entry, probe_cert_entry],
                 cert_verifier,
                 transport_config.clone(),
                 crypto_provider.clone(),
             ),
         }?;
 
-        let peer_id = crate::crypto::peer_id_from_certificate(&primary_certificate).unwrap();
+        let peer_id =
+            crate::crypto::peer_id_from_certificate(&primary_certs.peer_id.cert[0]).unwrap();
 
         Ok(EndpointConfig {
             peer_id,
-            client_certificate: primary_certificate,
-            pkcs8_der,
+            client_certs: primary_certs,
+            authentication,
             crypto_provider,
             quinn_server_config: server_config,
             quinn_client_config: client_config,
@@ -616,20 +711,94 @@ impl EndpointConfigBuilder {
         (certificate_der, key_der)
     }
 
+    /// Cert for our separate key. The extension ties that key to the Ed25519 one, so a peer
+    /// reads the same PeerId from either cert.
+    fn generate_auth_cert(
+        private_key: &[u8; 32],
+        auth_private_key: &AuthPrivateKey,
+        server_name: &str,
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        match auth_private_key {
+            AuthPrivateKey::Ed25519(secret_key) => {
+                let pkcs8 = ed25519::KeypairBytes {
+                    secret_key: *secret_key,
+                    public_key: None,
+                }
+                .to_pkcs8_der()
+                .unwrap();
+                let key_der = PrivateKeyDer::Pkcs8(pkcs8.as_bytes().to_vec().into());
+                let keypair =
+                    KeyPair::from_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519).unwrap();
+                let cert = Self::endorsed_cert(private_key, &keypair, server_name);
+                (cert, key_der)
+            }
+        }
+    }
+
+    /// Self-signed cert for `keypair` that carries the Ed25519 key's signature over it.
+    fn endorsed_cert(
+        private_key: &[u8; 32],
+        keypair: &KeyPair,
+        server_name: &str,
+    ) -> CertificateDer<'static> {
+        let mut params = CertificateParams::new(vec![server_name.to_owned()]).unwrap();
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                crate::crypto::IDENTITY_OID,
+                crate::crypto::identity_extension(private_key, &keypair.public_key_der()),
+            ));
+        params.self_signed(keypair).unwrap().der().to_owned()
+    }
+
+    fn certified_keys(
+        keypair: &ed25519::KeypairBytes,
+        auth_private_key: Option<&AuthPrivateKey>,
+        server_name: &str,
+        crypto_provider: &rustls::crypto::CryptoProvider,
+    ) -> Result<CertifiedKeys> {
+        let certified_key = |(cert, key_der)| -> Result<Arc<CertifiedKey>> {
+            let key = crypto_provider
+                .key_provider
+                .load_private_key(key_der)
+                .map_err(|_| anyhow::anyhow!("invalid private key"))?;
+            Ok(Arc::new(CertifiedKey::new(vec![cert], key)))
+        };
+
+        let auth = auth_private_key
+            .map(|auth_private_key| {
+                let private_key = &keypair.secret_key;
+                let cert = Self::generate_auth_cert(private_key, auth_private_key, server_name);
+                Ok::<_, crate::Error>((auth_private_key.scheme(), certified_key(cert)?))
+            })
+            .transpose()?;
+
+        Ok(CertifiedKeys {
+            peer_id: certified_key(Self::generate_cert(keypair, server_name))?,
+            auth,
+        })
+    }
+
     fn server_crypto(
-        certs: Vec<(String, CertificateDer<'static>)>,
-        pkcs8_der: PrivateKeyDer<'static>,
+        certs: Vec<(String, CertifiedKeys)>,
         cert_verifier: Arc<CertVerifier>,
         crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> Result<rustls::ServerConfig> {
-        let mut server_cert_resolver = rustls::server::ResolvesServerCertUsingSni::new();
-        let key = crypto_provider
-            .key_provider
-            .load_private_key(pkcs8_der)
-            .map_err(|_| anyhow::anyhow!("invalid private key"))?;
-        for (server_name, cert) in certs {
-            let certified_key = rustls::sign::CertifiedKey::new(vec![cert], key.clone());
-            server_cert_resolver.add(&server_name, certified_key)?;
+        let mut server_cert_resolver = ServerCertResolver {
+            peer_id: ResolvesServerCertUsingSni::new(),
+            auth: None,
+        };
+        for (server_name, certs) in certs {
+            server_cert_resolver
+                .peer_id
+                .add(&server_name, CertifiedKey::clone(&certs.peer_id))?;
+            if let Some((scheme, auth)) = &certs.auth {
+                server_cert_resolver
+                    .auth
+                    .get_or_insert_with(|| (*scheme, ResolvesServerCertUsingSni::new()))
+                    .1
+                    .add(&server_name, CertifiedKey::clone(auth))?;
+            }
         }
 
         Ok(rustls::ServerConfig::builder_with_provider(crypto_provider)
@@ -639,13 +808,12 @@ impl EndpointConfigBuilder {
     }
 
     fn server_config(
-        certs: Vec<(String, CertificateDer<'static>)>,
-        pkcs8_der: PrivateKeyDer<'static>,
+        certs: Vec<(String, CertifiedKeys)>,
         cert_verifier: Arc<CertVerifier>,
         transport_config: Arc<quinn::TransportConfig>,
         crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> Result<quinn::ServerConfig> {
-        let server_crypto = Self::server_crypto(certs, pkcs8_der, cert_verifier, crypto_provider)?;
+        let server_crypto = Self::server_crypto(certs, cert_verifier, crypto_provider)?;
 
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto).unwrap(),
@@ -655,8 +823,7 @@ impl EndpointConfigBuilder {
     }
 
     fn client_crypto(
-        cert: CertificateDer<'static>,
-        pkcs8_der: PrivateKeyDer<'static>,
+        certs: Arc<CertifiedKeys>,
         cert_verifier: Arc<dyn ServerCertVerifier>,
         crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> Result<rustls::ClientConfig> {
@@ -664,17 +831,16 @@ impl EndpointConfigBuilder {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(cert_verifier)
-            .with_client_auth_cert(vec![cert], pkcs8_der)?)
+            .with_client_cert_resolver(certs))
     }
 
     fn client_config(
-        cert: CertificateDer<'static>,
-        pkcs8_der: PrivateKeyDer<'static>,
+        certs: Arc<CertifiedKeys>,
         cert_verifier: Arc<CertVerifier>,
         transport_config: Arc<quinn::TransportConfig>,
         crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> Result<quinn::ClientConfig> {
-        let client_crypto = Self::client_crypto(cert, pkcs8_der, cert_verifier, crypto_provider)?;
+        let client_crypto = Self::client_crypto(certs, cert_verifier, crypto_provider)?;
 
         let mut client = quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto).unwrap(),
@@ -687,9 +853,9 @@ impl EndpointConfigBuilder {
 #[derive(Debug)]
 pub(crate) struct EndpointConfig {
     peer_id: PeerId,
-    // Store client certificate for outbound connections initiation
-    client_certificate: CertificateDer<'static>,
-    pkcs8_der: PrivateKeyDer<'static>,
+    // Store client certificates for outbound connections initiation
+    client_certs: Arc<CertifiedKeys>,
+    authentication: Authentication,
     crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     quinn_server_config: quinn::ServerConfig,
     quinn_client_config: quinn::ClientConfig,
@@ -730,8 +896,7 @@ impl EndpointConfig {
 
     fn client_config_with_verifier(&self, verifier: ExpectedCertVerifier) -> quinn::ClientConfig {
         let client_crypto = EndpointConfigBuilder::client_crypto(
-            self.client_certificate.clone(),
-            self.pkcs8_der.clone_key(),
+            self.client_certs.clone(),
             Arc::new(verifier),
             self.crypto_provider.clone(),
         )
@@ -751,6 +916,7 @@ impl EndpointConfig {
         self.client_config_with_verifier(ExpectedCertVerifier(
             CertVerifier {
                 server_names: vec![self.server_name().into()],
+                authentication: self.authentication,
             },
             peer_id,
         ))
@@ -763,6 +929,7 @@ impl EndpointConfig {
         self.client_config_with_verifier(ExpectedCertVerifier(
             CertVerifier {
                 server_names: vec![PROBE_SERVER_NAME.into()],
+                authentication: self.authentication,
             },
             peer_id,
         ))
@@ -797,21 +964,83 @@ mod tests {
         }
     }
 
-    fn verifier() -> Arc<CertVerifier> {
+    fn verifier(authentication: Authentication) -> Arc<CertVerifier> {
         Arc::new(CertVerifier {
             server_names: vec![SERVER_NAME.to_owned()],
+            authentication,
         })
     }
 
+    /// One side of a handshake: its keys and what it lists.
+    struct Node {
+        keypair: ed25519::KeypairBytes,
+        auth_private_key: Option<AuthPrivateKey>,
+        authentication: Authentication,
+    }
+
+    type Scheme = fn([u8; 32]) -> AuthPrivateKey;
+
+    /// Every scheme a separate key can be of.
+    const SCHEMES: [Scheme; 1] = [AuthPrivateKey::Ed25519];
+
+    impl Node {
+        fn new() -> Self {
+            Self::with_scheme(AuthPrivateKey::Ed25519)
+        }
+
+        fn with_scheme(scheme: Scheme) -> Self {
+            Self {
+                keypair: random_keypair(),
+                auth_private_key: Some(scheme(random_keypair().secret_key)),
+                authentication: Authentication::SeparateKey,
+            }
+        }
+
+        fn certified_keys(&self, provider: &CryptoProvider) -> CertifiedKeys {
+            let auth_private_key = self.auth_private_key.as_ref();
+            EndpointConfigBuilder::certified_keys(
+                &self.keypair,
+                auth_private_key,
+                SERVER_NAME,
+                provider,
+            )
+            .unwrap()
+        }
+
+        fn client(&self, provider: Arc<CryptoProvider>) -> Arc<rustls::ClientConfig> {
+            let certs = Arc::new(self.certified_keys(&provider));
+            let verifier = verifier(self.authentication);
+            Arc::new(EndpointConfigBuilder::client_crypto(certs, verifier, provider).unwrap())
+        }
+
+        fn server(&self, provider: Arc<CryptoProvider>) -> Arc<rustls::ServerConfig> {
+            let certs = vec![(SERVER_NAME.to_owned(), self.certified_keys(&provider))];
+            let verifier = verifier(self.authentication);
+            Arc::new(EndpointConfigBuilder::server_crypto(certs, verifier, provider).unwrap())
+        }
+
+        /// What a peer reads from the cert of our PeerId key.
+        fn peer_id_identity(&self) -> (PeerId, Option<crate::AuthPublicKey>) {
+            let (cert, _) = EndpointConfigBuilder::generate_cert(&self.keypair, SERVER_NAME);
+            (
+                crate::crypto::peer_id_from_certificate(&cert).unwrap(),
+                None,
+            )
+        }
+
+        /// What a peer reads from the cert of our separate key.
+        fn auth_identity(&self) -> (PeerId, Option<crate::AuthPublicKey>) {
+            let auth_public_key = self.auth_private_key.as_ref().unwrap().public_key();
+            (self.peer_id_identity().0, Some(auth_public_key))
+        }
+    }
+
     fn client_tls(provider: Arc<CryptoProvider>) -> Arc<rustls::ClientConfig> {
-        let (cert, key) = EndpointConfigBuilder::generate_cert(&random_keypair(), SERVER_NAME);
-        Arc::new(EndpointConfigBuilder::client_crypto(cert, key, verifier(), provider).unwrap())
+        Node::new().client(provider)
     }
 
     fn server_tls(provider: Arc<CryptoProvider>) -> Arc<rustls::ServerConfig> {
-        let (cert, key) = EndpointConfigBuilder::generate_cert(&random_keypair(), SERVER_NAME);
-        let certs = vec![(SERVER_NAME.to_owned(), cert)];
-        Arc::new(EndpointConfigBuilder::server_crypto(certs, key, verifier(), provider).unwrap())
+        Node::new().server(provider)
     }
 
     /// quinn has no public API for the negotiated group, so drive rustls directly.
@@ -819,6 +1048,20 @@ mod tests {
         client: &Arc<rustls::ClientConfig>,
         server: &Arc<rustls::ServerConfig>,
     ) -> (NamedGroup, HandshakeKind) {
+        let (client, server) = connect(client, server);
+
+        let group = client.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            group,
+            server.negotiated_key_exchange_group().unwrap().name()
+        );
+        (group, client.handshake_kind().unwrap())
+    }
+
+    fn connect(
+        client: &Arc<rustls::ClientConfig>,
+        server: &Arc<rustls::ServerConfig>,
+    ) -> (rustls::ClientConnection, rustls::ServerConnection) {
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let mut client = rustls::ClientConnection::new(client.clone(), name).unwrap();
         let mut server = rustls::ServerConnection::new(server.clone()).unwrap();
@@ -844,12 +1087,7 @@ mod tests {
         }
         assert!(!client.is_handshaking() && !server.is_handshaking());
 
-        let group = client.negotiated_key_exchange_group().unwrap().name();
-        assert_eq!(
-            group,
-            server.negotiated_key_exchange_group().unwrap().name()
-        );
-        (group, client.handshake_kind().unwrap())
+        (client, server)
     }
 
     fn negotiated_group(client: KeyExchange, server: KeyExchange) -> NamedGroup {
@@ -952,6 +1190,312 @@ mod tests {
             assert_eq!(
                 hex::encode(peer_id.0),
                 "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+            );
+        }
+    }
+
+    /// PeerId and separate key (if it showed that cert) of the server and of the client, each as
+    /// the other side saw it.
+    fn identities(
+        client: &Arc<rustls::ClientConfig>,
+        server: &Arc<rustls::ServerConfig>,
+    ) -> [(PeerId, Option<crate::AuthPublicKey>); 2] {
+        let (client, server) = connect(client, server);
+        let identity = |certs: Option<&[CertificateDer<'static>]>| {
+            crate::crypto::peer_identity_from_certificate(&certs.unwrap()[0]).unwrap()
+        };
+        [
+            identity(client.peer_certificates()),
+            identity(server.peer_certificates()),
+        ]
+    }
+
+    /// Each side has a key of one scheme, and the two don't have to be the same.
+    #[test]
+    fn peers_show_separate_key_certs_under_the_same_peer_id() {
+        let provider = crypto_provider(Hybrid);
+
+        for client in SCHEMES {
+            for server in SCHEMES {
+                let (client, server) = (Node::with_scheme(client), Node::with_scheme(server));
+
+                let [server_seen, client_seen] = identities(
+                    &client.client(provider.clone()),
+                    &server.server(provider.clone()),
+                );
+
+                assert_eq!(server_seen, server.auth_identity());
+                assert_eq!(client_seen, client.auth_identity());
+            }
+        }
+    }
+
+    /// The separate key is optional. A node without one still takes the cert of a peer that
+    /// has one.
+    #[test]
+    fn node_without_a_separate_key_shows_its_peer_id_cert() {
+        let provider = crypto_provider(Hybrid);
+
+        for scheme in SCHEMES {
+            let with_key = Node::with_scheme(scheme);
+            let without_key = Node {
+                auth_private_key: None,
+                ..Node::new()
+            };
+
+            let [server_seen, client_seen] = identities(
+                &without_key.client(provider.clone()),
+                &with_key.server(provider.clone()),
+            );
+            assert_eq!(server_seen, with_key.auth_identity());
+            assert_eq!(client_seen, without_key.peer_id_identity());
+
+            let [server_seen, client_seen] = identities(
+                &with_key.client(provider.clone()),
+                &without_key.server(provider.clone()),
+            );
+            assert_eq!(server_seen, without_key.peer_id_identity());
+            assert_eq!(client_seen, with_key.auth_identity());
+        }
+    }
+
+    /// A resumed handshake sends no cert, and rustls hands back the one from the first handshake.
+    /// A connection reads the peer's PeerId and separate key from there.
+    #[test]
+    fn resumed_session_keeps_the_identity_of_the_first_handshake() {
+        let provider = crypto_provider(Hybrid);
+
+        for scheme in SCHEMES {
+            let (client, server) = (Node::with_scheme(scheme), Node::with_scheme(scheme));
+            let client_tls = client.client(provider.clone());
+            let server_tls = server.server(provider.clone());
+
+            let seen = || {
+                let (client, server) = connect(&client_tls, &server_tls);
+                let identity = |certs: Option<&[CertificateDer<'static>]>| {
+                    crate::crypto::peer_identity_from_certificate(&certs.unwrap()[0]).unwrap()
+                };
+                (
+                    client.handshake_kind().unwrap(),
+                    [
+                        identity(client.peer_certificates()),
+                        identity(server.peer_certificates()),
+                    ],
+                )
+            };
+            let identities = [server.auth_identity(), client.auth_identity()];
+
+            assert_eq!(seen(), (HandshakeKind::Full, identities.clone()));
+            assert_eq!(seen(), (HandshakeKind::Resumed, identities));
+        }
+    }
+
+    #[test]
+    fn authentication_defaults_to_separate_key() {
+        let parse = |json| serde_json::from_str::<Config>(json).unwrap().authentication;
+
+        assert_eq!(parse("{}").unwrap_or_default(), Authentication::SeparateKey);
+        assert_eq!(
+            parse(r#"{"authentication":"separate-key"}"#),
+            Some(Authentication::SeparateKey)
+        );
+        assert_eq!(
+            parse(r#"{"authentication":"peer-id-key"}"#),
+            Some(Authentication::PeerIdKey)
+        );
+    }
+
+    fn ed25519_keypair(seed: [u8; 32]) -> KeyPair {
+        let pkcs8 = ed25519::KeypairBytes {
+            secret_key: seed,
+            public_key: None,
+        }
+        .to_pkcs8_der()
+        .unwrap();
+        let key_der = PrivateKeyDer::Pkcs8(pkcs8.as_bytes().to_vec().into());
+        KeyPair::from_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519).unwrap()
+    }
+
+    /// A cert self-signed by `key`, with each of `extensions` as an identity extension.
+    fn cert_with(
+        key: &KeyPair,
+        extensions: impl IntoIterator<Item = Vec<u8>>,
+    ) -> CertificateDer<'static> {
+        let mut params = CertificateParams::new(vec![SERVER_NAME.to_owned()]).unwrap();
+        params
+            .custom_extensions
+            .extend(extensions.into_iter().map(|content| {
+                rcgen::CustomExtension::from_oid_content(crate::crypto::IDENTITY_OID, content)
+            }));
+        params.self_signed(key).unwrap().der().to_owned()
+    }
+
+    /// What a peer reads from that cert.
+    fn identity_with(
+        key: &KeyPair,
+        extension: Option<Vec<u8>>,
+    ) -> Result<(PeerId, Option<crate::AuthPublicKey>), rustls::Error> {
+        crate::crypto::peer_identity_from_certificate(&cert_with(key, extension))
+    }
+
+    fn cert_cannot_claim_another_peer_id(keypair: fn([u8; 32]) -> KeyPair) {
+        let (victim, attacker) = ([1; 32], [2; 32]);
+        let (victim_key, attacker_key) = (keypair([3; 32]), keypair([4; 32]));
+        let identity = |extension| identity_with(&attacker_key, extension);
+        // Same cert through the verifier, so a bad one fails the handshake.
+        let accepted = |extensions: Vec<Vec<u8>>| {
+            let cert = cert_with(&attacker_key, extensions);
+            accepts(Authentication::SeparateKey, &cert)
+        };
+        let extension = crate::crypto::identity_extension;
+
+        let honest = extension(&attacker, &attacker_key.public_key_der());
+        // The victim's own extension, which signs for the victim's key, not this one.
+        let replayed = extension(&victim, &victim_key.public_key_der());
+        // The attacker's signature with the victim's Ed25519 key swapped in.
+        let mut forged = honest.clone();
+        forged[2..34].copy_from_slice(&replayed[2..34]);
+        // A signature over the bare key, which would not say what scheme the key is for.
+        let schemeless = extension(&attacker, attacker_key.public_key_raw());
+        let truncated = honest[..honest.len() - 1].to_vec();
+
+        let attacker_peer_id = Node {
+            keypair: ed25519::KeypairBytes {
+                secret_key: attacker,
+                public_key: None,
+            },
+            ..Node::new()
+        }
+        .peer_id_identity()
+        .0;
+        assert_eq!(identity(Some(honest.clone())).unwrap().0, attacker_peer_id);
+        assert_eq!(accepted(vec![honest.clone()]), [true; 2]);
+        for extension in [replayed, forged, schemeless, truncated] {
+            assert!(identity(Some(extension.clone())).is_err());
+            assert_eq!(accepted(vec![extension]), [false; 2]);
+        }
+        // Two of them are refused, whatever they say.
+        let twice = vec![honest.clone(), honest];
+        assert!(crate::crypto::peer_identity_from_certificate(&cert_with(
+            &attacker_key,
+            twice.clone()
+        ))
+        .is_err());
+        assert_eq!(accepted(twice), [false; 2]);
+    }
+
+    /// A cert for a separate key only gets a PeerId through that PeerId's signature over its key.
+    #[test]
+    fn separate_key_cert_cannot_claim_another_peer_id() {
+        cert_cannot_claim_another_peer_id(ed25519_keypair);
+    }
+
+    /// Without the extension a cert stands for its own key, which has to be an Ed25519 one.
+    #[test]
+    fn cert_without_the_extension_is_for_its_own_key() {
+        let ed25519 = ed25519_keypair([3; 32]);
+        let (peer_id, auth_public_key) = identity_with(&ed25519, None).unwrap();
+        assert_eq!(peer_id.0, ed25519.public_key_raw());
+        assert_eq!(auth_public_key, None);
+
+        let p256 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        assert!(identity_with(&p256, None).is_err());
+    }
+
+    #[test]
+    fn cert_with_trailing_bytes_is_refused() {
+        for scheme in SCHEMES {
+            let node = Node::with_scheme(scheme);
+            let (peer_id_cert, _) =
+                EndpointConfigBuilder::generate_cert(&node.keypair, SERVER_NAME);
+
+            for cert in [peer_id_cert, auth_cert(&node)] {
+                let mut cert = cert.to_vec();
+                cert.push(0);
+                assert!(crate::crypto::peer_identity_from_certificate(&cert.into()).is_err());
+            }
+        }
+    }
+
+    /// The PeerId key can only sign for a key of a scheme we know.
+    #[test]
+    fn separate_key_of_an_unknown_scheme_is_refused() {
+        let p256 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let extension = crate::crypto::identity_extension(&[1; 32], &p256.public_key_der());
+
+        assert!(identity_with(&p256, Some(extension)).is_err());
+    }
+
+    /// Peers read our PeerId from this extension, so its bytes can't change between releases.
+    #[test]
+    fn identity_extension_is_stable() {
+        use x509_parser::prelude::FromDer;
+
+        let digest = |auth_private_key| {
+            let (cert, _) =
+                EndpointConfigBuilder::generate_auth_cert(&[7; 32], &auth_private_key, SERVER_NAME);
+            let cert = x509_parser::certificate::X509Certificate::from_der(&cert)
+                .unwrap()
+                .1;
+            let oid = x509_parser::asn1_rs::Oid::from(crate::crypto::IDENTITY_OID).unwrap();
+            let extension = cert.get_extension_unique(&oid).unwrap().unwrap();
+
+            assert!(!extension.critical);
+            assert_eq!(extension.value.len(), 98);
+            hex::encode(aws_lc_rs::digest::digest(
+                &aws_lc_rs::digest::SHA256,
+                extension.value,
+            ))
+        };
+
+        assert_eq!(
+            digest(AuthPrivateKey::Ed25519([9; 32])),
+            "fc5ad8c17c62790636b70c0cdd5da1db286ed1f0788271c84f590353e6b4363c"
+        );
+    }
+
+    fn auth_cert(node: &Node) -> CertificateDer<'static> {
+        let auth_private_key = node.auth_private_key.as_ref().unwrap();
+        let private_key = &node.keypair.secret_key;
+        EndpointConfigBuilder::generate_auth_cert(private_key, auth_private_key, SERVER_NAME).0
+    }
+
+    fn accepts(authentication: Authentication, cert: &CertificateDer<'_>) -> [bool; 2] {
+        use rustls::server::danger::ClientCertVerifier;
+
+        let verifier = verifier(authentication);
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+        [
+            verifier
+                .verify_server_cert(cert, &[], &name, &[], now)
+                .is_ok(),
+            verifier.verify_client_cert(cert, &[], now).is_ok(),
+        ]
+    }
+
+    /// `PeerIdKey` is the rollback, so a cert for a separate key must not get through even from
+    /// a peer that sends one without being asked.
+    #[test]
+    fn peer_id_key_node_refuses_a_separate_key_cert() {
+        for scheme in SCHEMES {
+            let auth_cert = auth_cert(&Node::with_scheme(scheme));
+
+            assert_eq!(accepts(Authentication::SeparateKey, &auth_cert), [true; 2]);
+            assert_eq!(accepts(Authentication::PeerIdKey, &auth_cert), [false; 2]);
+        }
+    }
+
+    /// The cert is its own trust anchor, and its own signature is still checked.
+    #[test]
+    fn separate_key_cert_with_a_broken_self_signature_is_refused() {
+        for scheme in SCHEMES {
+            let mut auth_cert = auth_cert(&Node::with_scheme(scheme)).to_vec();
+            *auth_cert.last_mut().unwrap() ^= 1;
+
+            assert_eq!(
+                accepts(Authentication::SeparateKey, &auth_cert.into()),
+                [false; 2]
             );
         }
     }

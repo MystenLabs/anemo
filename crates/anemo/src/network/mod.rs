@@ -1,9 +1,10 @@
 use crate::{
     config::EndpointConfig,
+    connection::Connection,
     endpoint::Endpoint,
     middleware::{add_extension::AddExtensionLayer, timeout},
     types::{Address, DisconnectReason, PeerEvent},
-    Config, PeerId, Request, Response, Result,
+    AuthPrivateKey, Config, ConnectionOrigin, PeerId, Request, Response, Result,
 };
 use anyhow::anyhow;
 use bytes::Bytes;
@@ -50,6 +51,9 @@ pub struct Builder {
     /// Ed25519 Private Key
     private_key: Option<[u8; 32]>,
 
+    /// Private Key to authenticate with, if not the Ed25519 one
+    auth_private_key: Option<AuthPrivateKey>,
+
     /// Layer to apply to all outbound requests
     outbound_request_layer: Option<OutboundRequestLayer>,
 }
@@ -86,6 +90,24 @@ impl Builder {
     /// The corresponding Public Key will be this node's [`PeerId`].
     pub fn private_key(mut self, private_key: [u8; 32]) -> Self {
         self.private_key = Some(private_key);
+        self
+    }
+
+    /// Set a Private Key to authenticate with that is separate from the Ed25519 one. The Ed25519
+    /// key stays the node's `PeerId` and signs for this key in the certificate. Peers that
+    /// recorded its [public key](AuthPrivateKey::public_key) accept nothing else from this node.
+    /// Optional.
+    ///
+    /// A node shows the certificate of this key to peers that list its scheme. Every peer lists
+    /// Ed25519, and one from before this reads the key of an Ed25519 certificate as the `PeerId`,
+    /// so it takes a node with an Ed25519 key here for another peer.
+    ///
+    /// Guard it like the Ed25519 key. The signature that ties the two keys together is public
+    /// and does not expire, so this key alone is enough to connect as this node to peers that
+    /// take such certificates. A peer stops taking a leaked key only once it has another one on
+    /// record for this node.
+    pub fn auth_private_key(mut self, auth_private_key: AuthPrivateKey) -> Self {
+        self.auth_private_key = Some(auth_private_key);
         self
     }
 
@@ -136,9 +158,11 @@ impl Builder {
         let endpoint_config = EndpointConfig::builder()
             .transport_config(config.transport_config())
             .key_exchange(config.key_exchange.unwrap_or_default())
+            .authentication(config.authentication.unwrap_or_default())
             .server_name(primary_server_name)
             .alternate_server_name(alternate_server_name)
             .private_key(private_key)
+            .auth_private_key(self.auth_private_key)
             .build()?;
 
         let addrs: Vec<_> = self.bind_address.to_socket_addrs()?.collect();
@@ -315,6 +339,7 @@ impl Network {
             server_name: None,
             alternate_server_name: None,
             private_key: None,
+            auth_private_key: None,
             outbound_request_layer: None,
         }
     }
@@ -475,8 +500,20 @@ impl NetworkInner {
         match tokio::time::timeout(self.config.connect_timeout(), connecting).await {
             // TLS completed, including verifying the server's identity against `expected_peer_id`.
             Ok(Ok(connection)) => {
+                // Same rule as for a peer we connect to: a recorded key has to be shown.
+                let checked = Connection::new(connection.clone(), ConnectionOrigin::Outbound)
+                    .and_then(|peer| {
+                        self.known_peers
+                            .check_auth_public_key(&peer.peer_id(), peer.auth_public_key())
+                    });
                 connection.close(0u32.into(), b"probe complete");
-                ProbeOutcome::Reachable
+                match checked {
+                    Ok(()) => ProbeOutcome::Reachable,
+                    Err(e) => {
+                        trace!(%socket_addr, "probe: {e}");
+                        ProbeOutcome::WrongIdentity
+                    }
+                }
             }
             Ok(Err(e)) => {
                 trace!(%socket_addr, "probe: connection failed: {e}");

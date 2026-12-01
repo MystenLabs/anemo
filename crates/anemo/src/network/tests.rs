@@ -1015,6 +1015,11 @@ async fn recorded_ed25519_key_is_enforced() -> Result<()> {
     recorded_auth_key_is_enforced(AuthPrivateKey::Ed25519).await
 }
 
+#[tokio::test]
+async fn recorded_ml_dsa_44_key_is_enforced() -> Result<()> {
+    recorded_auth_key_is_enforced(AuthPrivateKey::MlDsa44).await
+}
+
 async fn recorded_auth_key_is_enforced(scheme: Scheme) -> Result<()> {
     let _guard = crate::init_tracing_for_testing();
 
@@ -1063,6 +1068,11 @@ async fn recorded_auth_key_is_enforced(scheme: Scheme) -> Result<()> {
 #[tokio::test]
 async fn ed25519_key_recorded_later_applies_to_an_open_connection() -> Result<()> {
     key_recorded_later_applies_to_an_open_connection(AuthPrivateKey::Ed25519).await
+}
+
+#[tokio::test]
+async fn ml_dsa_44_key_recorded_later_applies_to_an_open_connection() -> Result<()> {
+    key_recorded_later_applies_to_an_open_connection(AuthPrivateKey::MlDsa44).await
 }
 
 async fn key_recorded_later_applies_to_an_open_connection(scheme: Scheme) -> Result<()> {
@@ -1137,6 +1147,38 @@ async fn peer_id_key_authentication_takes_and_shows_no_separate_key() -> Result<
         .unwrap_err();
     with_key
         .connect_with_peer_id(rollback.local_addr(), rollback.peer_id())
+        .await
+        .unwrap_err();
+
+    Ok(())
+}
+
+/// An ML-DSA-44 key is only shown to peers that list the scheme, so a `PeerIdKey` node and a
+/// peer with one still connect, on the certs of their PeerId keys.
+#[tokio::test]
+async fn peer_id_key_authentication_connects_to_an_ml_dsa_44_peer() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let peer_id_key = Config {
+        authentication: Some(crate::Authentication::PeerIdKey),
+        ..Default::default()
+    };
+    let (rollback, _) = build_network_with_auth_key(AuthPrivateKey::MlDsa44, peer_id_key)?;
+    let (network, key) = build_network_with_auth_key(AuthPrivateKey::MlDsa44, Config::default())?;
+
+    rollback
+        .connect_with_peer_id(network.local_addr(), network.peer_id())
+        .await?;
+    rollback.disconnect(network.peer_id())?;
+    network
+        .connect_with_peer_id(rollback.local_addr(), rollback.peer_id())
+        .await?;
+    rollback.disconnect(network.peer_id())?;
+
+    // The `PeerIdKey` node does not list ML-DSA-44, so it never sees the key it has on record.
+    record_auth_key(&rollback, &network, &key);
+    rollback
+        .connect_with_peer_id(network.local_addr(), network.peer_id())
         .await
         .unwrap_err();
 

@@ -1,9 +1,11 @@
 mod address;
+mod auth_key;
 mod peer_id;
 pub mod request;
 pub mod response;
 
 pub use address::Address;
+pub use auth_key::{AuthPrivateKey, AuthPublicKey};
 pub use peer_id::{ConnectionOrigin, Direction, PeerId};
 
 pub use http::Extensions;
@@ -54,6 +56,12 @@ pub struct PeerInfo {
     pub peer_id: PeerId,
     pub affinity: PeerAffinity,
     pub address: Vec<Address>,
+    /// The key the peer authenticates with next to its `PeerId` key (see
+    /// [`AuthPrivateKey::public_key`]), if we know it. When set, the peer has to authenticate
+    /// with this key and the certificate of its `PeerId` key alone is rejected. A connection
+    /// that is already open is dropped at the next connectivity check if the peer did not show
+    /// this key on it.
+    pub auth_public_key: Option<AuthPublicKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

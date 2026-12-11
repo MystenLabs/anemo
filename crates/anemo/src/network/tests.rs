@@ -1,6 +1,6 @@
 use crate::{
-    types::PeerEvent, Config, KeyExchange, Network, NetworkRef, ProbeOutcome, Request, Response,
-    Result,
+    types::PeerEvent, AuthPrivateKey, AuthPublicKey, Config, KeyExchange, Network, NetworkRef,
+    PeerId, ProbeOutcome, Request, Response, Result,
 };
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::FutureExt;
@@ -329,6 +329,7 @@ async fn reject_peer_with_affinity_never() -> Result<()> {
         peer_id: network_2.peer_id(),
         affinity: crate::types::PeerAffinity::Never,
         address: vec![],
+        auth_public_key: None,
     };
     network_1.known_peers().insert(peer_info_2);
 
@@ -357,6 +358,7 @@ async fn peers_with_affinity_never_are_not_dialed_in_the_background() -> Result<
         peer_id: network_2.peer_id(),
         affinity: crate::types::PeerAffinity::Never,
         address: vec![],
+        auth_public_key: None,
     };
     network_1.known_peers().insert(peer_info_2);
     // Configure peer 3 with high affinity
@@ -364,6 +366,7 @@ async fn peers_with_affinity_never_are_not_dialed_in_the_background() -> Result<
         peer_id: network_3.peer_id(),
         affinity: crate::types::PeerAffinity::High,
         address: vec![network_3.local_addr().into()],
+        auth_public_key: None,
     };
     network_1.known_peers().insert(peer_info_3);
     // Configure peer 4 with Allowed affinity
@@ -371,6 +374,7 @@ async fn peers_with_affinity_never_are_not_dialed_in_the_background() -> Result<
         peer_id: network_4.peer_id(),
         affinity: crate::types::PeerAffinity::Allowed,
         address: vec![network_4.local_addr().into()],
+        auth_public_key: None,
     };
     network_1.known_peers().insert(peer_info_4);
 
@@ -510,6 +514,7 @@ async fn basic_connectivity_check() -> Result<()> {
         peer_id: peer_id_2,
         affinity: crate::types::PeerAffinity::High,
         address: vec![network_2.local_addr().into()],
+        auth_public_key: None,
     };
     let mut subscriber_1 = network_1.subscribe()?.0;
     let mut subscriber_2 = network_2.subscribe()?.0;
@@ -553,12 +558,14 @@ async fn basic_connectivity_check_with_allowlist_affinity() -> Result<()> {
         peer_id: peer_id_2,
         affinity: crate::types::PeerAffinity::Allowed,
         address: vec![network_2.local_addr().into()],
+        auth_public_key: None,
     });
 
     network_2.known_peers().insert(crate::types::PeerInfo {
         peer_id: peer_id_1,
         affinity: crate::types::PeerAffinity::Allowed,
         address: vec![network_1.local_addr().into()],
+        auth_public_key: None,
     });
     // Peers shouldn't connect each other.
     let mut timeout = tokio::time::sleep(Duration::from_secs(5)).boxed();
@@ -574,6 +581,7 @@ async fn basic_connectivity_check_with_allowlist_affinity() -> Result<()> {
         peer_id: peer_id_2,
         affinity: crate::types::PeerAffinity::High,
         address: vec![network_2.local_addr().into()],
+        auth_public_key: None,
     });
 
     // Expect both to have new peer events.
@@ -971,6 +979,222 @@ async fn network_ref_via_extension() -> Result<()> {
         .into_inner();
 
     assert_eq!(1, response.get_u8());
+
+    Ok(())
+}
+
+/// A network with a separate key, and that key the way a peer would record it.
+fn build_network_with_auth_key(config: Config) -> Result<(Network, AuthPublicKey)> {
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+    let auth_private_key = AuthPrivateKey::MlDsa44(seed);
+
+    let network = Network::bind("localhost:0")
+        .random_private_key()
+        .auth_private_key(auth_private_key.clone())
+        .server_name("test")
+        .config(config)
+        .start(echo_service())?;
+
+    Ok((network, auth_private_key.public_key()))
+}
+
+fn record_auth_key(network: &Network, peer_id: PeerId, auth_public_key: &AuthPublicKey) {
+    network.known_peers().insert(crate::types::PeerInfo {
+        peer_id,
+        affinity: crate::types::PeerAffinity::Allowed,
+        address: vec![],
+        auth_public_key: Some(auth_public_key.clone()),
+    });
+}
+
+/// A key no one holds.
+fn unheld_key(seed: u8) -> AuthPublicKey {
+    AuthPrivateKey::MlDsa44([seed; 32]).public_key()
+}
+
+#[tokio::test]
+async fn recorded_auth_key_is_enforced() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let network_1 = build_network()?;
+    let (network_2, key_2) = build_network_with_auth_key(Config::default())?;
+    let (network_3, _) = build_network_with_auth_key(Config::default())?;
+    let network_4 = build_network()?;
+    let (network_5, _) = build_network_with_auth_key(Config::default())?;
+
+    // Peer 2 is recorded with its own key. Peer 3 is recorded with another key, and peer 4 with
+    // a key though it has none. Peer 5 has a key and nothing on record.
+    record_auth_key(&network_1, network_2.peer_id(), &key_2);
+    record_auth_key(&network_1, network_3.peer_id(), &unheld_key(3));
+    record_auth_key(&network_1, network_4.peer_id(), &unheld_key(4));
+
+    network_1
+        .connect_with_peer_id(network_2.local_addr(), network_2.peer_id())
+        .await?;
+    assert_eq!(
+        network_1
+            .probe_address(network_2.local_addr(), network_2.peer_id())
+            .await,
+        ProbeOutcome::Reachable
+    );
+
+    // Peers 3 to 5 hold the right PeerId key, and that is not enough in either direction.
+    for peer in [&network_3, &network_4, &network_5] {
+        network_1
+            .connect_with_peer_id(peer.local_addr(), peer.peer_id())
+            .await
+            .unwrap_err();
+        network_1.connect(peer.local_addr()).await.unwrap_err();
+        peer.connect_with_peer_id(network_1.local_addr(), network_1.peer_id())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            network_1
+                .probe_address(peer.local_addr(), peer.peer_id())
+                .await,
+            ProbeOutcome::WrongIdentity
+        );
+    }
+    assert_eq!(network_1.peers(), vec![network_2.peer_id()]);
+
+    Ok(())
+}
+
+/// The cert of a separate key names no peer. The records say which one it stands for, whoever
+/// was dialed.
+#[tokio::test]
+async fn separate_key_stands_for_the_peer_that_has_it_on_record() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let network_1 = build_network()?;
+    let (network_2, key_2) = build_network_with_auth_key(Config::default())?;
+    let other = PeerId([1; 32]);
+    record_auth_key(&network_1, other, &key_2);
+
+    network_1
+        .connect_with_peer_id(network_2.local_addr(), network_2.peer_id())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        network_1
+            .probe_address(network_2.local_addr(), network_2.peer_id())
+            .await,
+        ProbeOutcome::WrongIdentity
+    );
+
+    assert_eq!(network_1.connect(network_2.local_addr()).await?, other);
+    assert_eq!(network_1.peers(), vec![other]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn records_changed_later_apply_to_an_open_connection() -> Result<()> {
+    use crate::types::{DisconnectReason, PeerEvent::*};
+
+    let _guard = crate::init_tracing_for_testing();
+
+    let network_1 = build_network_with_config(Config {
+        connectivity_check_interval_ms: Some(50),
+        ..Default::default()
+    })?;
+    let network_2 = build_network()?;
+    let (network_3, key_3) = build_network_with_auth_key(Config::default())?;
+    let mut subscriber_1 = network_1.subscribe()?.0;
+    record_auth_key(&network_1, network_3.peer_id(), &key_3);
+
+    for peer in [&network_2, &network_3] {
+        network_1
+            .connect_with_peer_id(peer.local_addr(), peer.peer_id())
+            .await?;
+        assert_eq!(NewPeer(peer.peer_id()), subscriber_1.recv().await?);
+    }
+
+    // Peer 2 showed the cert of its PeerId key, and now has a key on record. Then peer 3 gets
+    // another key on record, like after a rotation.
+    for (peer, key) in [(&network_2, unheld_key(2)), (&network_3, unheld_key(3))] {
+        record_auth_key(&network_1, peer.peer_id(), &key);
+
+        let lost = tokio::time::timeout(Duration::from_secs(5), subscriber_1.recv()).await;
+        assert_eq!(
+            lost.unwrap()?,
+            LostPeer(peer.peer_id(), DisconnectReason::Requested)
+        );
+    }
+    assert!(network_1.peers().is_empty());
+
+    Ok(())
+}
+
+/// The cert is looked up before the wire handshake, and the peer decides how long that takes. A
+/// key recorded for it meanwhile still keeps the connection out.
+#[tokio::test]
+async fn records_changed_during_the_handshake_apply() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let network = build_network()?;
+    // A bare endpoint, so it can hold back its version frame.
+    let config = crate::config::EndpointConfig::random("test");
+    let peer_id = config.peer_id();
+    let socket = std::net::UdpSocket::bind("localhost:0")?;
+    let endpoint = crate::endpoint::Endpoint::new(config, socket, crate::KnownPeers::new())?;
+
+    let dial = tokio::spawn({
+        let network = network.clone();
+        let address = endpoint.local_addr();
+        async move { network.connect_with_peer_id(address, peer_id).await }
+    });
+    let connection = endpoint.accept().await.unwrap().accept()?.await?;
+    // Gives the dialer time to look the cert up first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    record_auth_key(&network, peer_id, &unheld_key(1));
+
+    let mut send_stream = connection.open_uni().await?;
+    super::wire::write_version_frame(&mut send_stream, crate::types::Version::V1).await?;
+    send_stream.finish()?;
+
+    dial.await?.unwrap_err();
+    assert!(network.peers().is_empty());
+
+    Ok(())
+}
+
+/// A `PeerIdKey` node does not show its own key and takes no cert for a peer's. It still
+/// connects to a peer with a key, on the certs of their PeerId keys.
+#[tokio::test]
+async fn peer_id_key_authentication_takes_and_shows_no_separate_key() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let peer_id_key = Config {
+        authentication: Some(crate::Authentication::PeerIdKey),
+        ..Default::default()
+    };
+    let (rollback, rollback_key) = build_network_with_auth_key(peer_id_key)?;
+    let (network, key) = build_network_with_auth_key(Config::default())?;
+
+    rollback
+        .connect_with_peer_id(network.local_addr(), network.peer_id())
+        .await?;
+    rollback.disconnect(network.peer_id())?;
+    network
+        .connect_with_peer_id(rollback.local_addr(), rollback.peer_id())
+        .await?;
+    rollback.disconnect(network.peer_id())?;
+
+    // It did not show its own key, so a peer that recorded it turns it away.
+    record_auth_key(&network, rollback.peer_id(), &rollback_key);
+    network
+        .connect_with_peer_id(rollback.local_addr(), rollback.peer_id())
+        .await
+        .unwrap_err();
+
+    // It does not list ML-DSA-44, so it never sees the key it has on record for a peer.
+    record_auth_key(&rollback, network.peer_id(), &key);
+    rollback
+        .connect_with_peer_id(network.local_addr(), network.peer_id())
+        .await
+        .unwrap_err();
 
     Ok(())
 }

@@ -3,6 +3,7 @@ use super::request_handler::InboundRequestHandler;
 use crate::{
     config::Config,
     connection::Connection,
+    crypto::CertKey,
     endpoint::{Connecting, Endpoint, Incoming},
     types::{Address, DisconnectReason, PeerAffinity, PeerEvent, PeerInfo},
     ConnectionOrigin, PeerId, Request, Response, Result,
@@ -374,6 +375,20 @@ impl ConnectionManager {
             target_peer_id,
         }: ConnectingOutput,
     ) {
+        // The peer decides how long the wire handshake takes, so look its cert up again here, in
+        // case its records changed meanwhile, before it can stand in for a connection we have.
+        let connecting_result = connecting_result.and_then(|connection| {
+            let stands_for = self.known_peers.peer_id_for(connection.cert_key());
+            if stands_for.as_ref().ok() == Some(&connection.peer_id()) {
+                return Ok(connection);
+            }
+            connection.close();
+            Err(anyhow::anyhow!(
+                "cert of peer {} no longer stands for it",
+                connection.peer_id()
+            ))
+        });
+
         match connecting_result {
             Ok(new_connection) => {
                 let peer_id = new_connection.peer_id();
@@ -439,6 +454,19 @@ impl ConnectionManager {
                 // Dialing is in progress
                 Err(oneshot::error::TryRecvError::Empty) => true,
             });
+
+        // Records changed after a connection was set up apply to that connection too.
+        for peer_id in self.active_peers.peers() {
+            let Some(connection) = self.active_peers.get(&peer_id) else {
+                continue;
+            };
+            let stands_for = self.known_peers.peer_id_for(connection.cert_key());
+            if stands_for.as_ref().ok() != Some(&peer_id) {
+                debug!(%peer_id, "dropping connection: its cert no longer stands for it");
+                self.active_peers
+                    .remove(&peer_id, DisconnectReason::Requested);
+            }
+        }
 
         let eligible: Vec<_> = {
             let active_peers = self.active_peers.inner();
@@ -525,6 +553,16 @@ impl ConnectionManager {
                 endpoint.connect(socket_addr)
             }?
             .await?;
+
+            // The handshake only held a cert of a PeerId key to `peer_id`.
+            if let Some(peer_id) = peer_id {
+                if connection.peer_id() != peer_id {
+                    return Err(anyhow::anyhow!(
+                        "expected peer {peer_id}, connected to {}",
+                        connection.peer_id()
+                    ));
+                }
+            }
 
             super::wire::handshake(connection).await
         };
@@ -809,6 +847,37 @@ impl KnownPeers {
         self.inner().values().cloned().collect()
     }
 
+    /// The peer a cert of `key` stands for. A PeerId key stands for its own peer, unless that
+    /// peer has a key on record: its PeerId key alone would then still be enough to connect as
+    /// it. A separate key stands for the one peer that has it on record, and for no one if none
+    /// or several do.
+    pub(crate) fn peer_id_for(&self, key: &CertKey) -> Result<PeerId> {
+        let known_peers = self.inner();
+        match key {
+            CertKey::PeerId(peer_id) => {
+                let recorded = known_peers.get(peer_id);
+                if recorded.is_some_and(|info| info.auth_public_key.is_some()) {
+                    return Err(anyhow::anyhow!(
+                        "peer {peer_id} did not show the key recorded for it"
+                    ));
+                }
+                Ok(*peer_id)
+            }
+            CertKey::Auth(key) => {
+                let mut peers = known_peers
+                    .values()
+                    .filter(|info| info.auth_public_key.as_ref() == Some(key));
+                match (peers.next(), peers.next()) {
+                    (Some(info), None) => Ok(info.peer_id),
+                    (None, _) => Err(anyhow::anyhow!("no peer has this key on record")),
+                    (Some(_), Some(_)) => {
+                        Err(anyhow::anyhow!("more than one peer has this key on record"))
+                    }
+                }
+            }
+        }
+    }
+
     pub fn insert(&self, peer_info: PeerInfo) -> Option<PeerInfo> {
         self.inner_mut().insert(peer_info.peer_id, peer_info)
     }
@@ -839,6 +908,32 @@ impl KnownPeers {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cert_stands_for_the_peer_that_has_its_key_on_record() {
+        let known_peers = KnownPeers::new();
+        let (peer_id, other) = (PeerId([1; 32]), PeerId([2; 32]));
+        let key = crate::AuthPublicKey::MlDsa44(Bytes::from_static(&[3; 1312]));
+        let record = |peer_id| PeerInfo {
+            peer_id,
+            affinity: PeerAffinity::Allowed,
+            address: vec![],
+            auth_public_key: Some(key.clone()),
+        };
+        let stands_for = |cert_key| known_peers.peer_id_for(&cert_key).ok();
+
+        // With nothing on record, a separate key could be anyone's.
+        assert_eq!(stands_for(CertKey::PeerId(peer_id)), Some(peer_id));
+        assert_eq!(stands_for(CertKey::Auth(key.clone())), None);
+
+        known_peers.insert(record(peer_id));
+        assert_eq!(stands_for(CertKey::Auth(key.clone())), Some(peer_id));
+        // The peer showed the cert of its PeerId key.
+        assert_eq!(stands_for(CertKey::PeerId(peer_id)), None);
+
+        known_peers.insert(record(other));
+        assert_eq!(stands_for(CertKey::Auth(key)), None);
+    }
 
     #[test]
     fn backoff() {
@@ -882,7 +977,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = socket.local_addr().unwrap();
         let config = crate::config::EndpointConfig::random("test");
-        let endpoint = Arc::new(Endpoint::new(config, socket).unwrap());
+        let endpoint = Arc::new(Endpoint::new(config, socket, Default::default()).unwrap());
         let (connection_manager, sender) = ConnectionManager::new(
             Default::default(),
             endpoint,

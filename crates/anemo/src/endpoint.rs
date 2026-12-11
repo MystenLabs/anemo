@@ -1,4 +1,6 @@
-use crate::{config::EndpointConfig, connection::Connection, ConnectionOrigin, PeerId, Result};
+use crate::{
+    config::EndpointConfig, connection::Connection, ConnectionOrigin, KnownPeers, PeerId, Result,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{
@@ -21,10 +23,16 @@ pub(crate) struct Endpoint {
     inner: quinn::Endpoint,
     local_addr: RwLock<SocketAddr>,
     config: EndpointConfig,
+    // Which peer a connection is with depends on its cert and these records
+    known_peers: KnownPeers,
 }
 
 impl Endpoint {
-    pub fn new(config: EndpointConfig, socket: std::net::UdpSocket) -> Result<Self> {
+    pub fn new(
+        config: EndpointConfig,
+        socket: std::net::UdpSocket,
+        known_peers: KnownPeers,
+    ) -> Result<Self> {
         let local_addr = socket.local_addr()?.pipe(RwLock::new);
         let server_config = config.server_config().clone();
         let endpoint = quinn::Endpoint::new(
@@ -38,6 +46,7 @@ impl Endpoint {
             inner: endpoint,
             local_addr,
             config,
+            known_peers,
         };
 
         Ok(endpoint)
@@ -49,7 +58,7 @@ impl Endpoint {
         addr: A,
     ) -> Result<Self> {
         let socket = std::net::UdpSocket::bind(addr.into())?;
-        Self::new(config, socket)
+        Self::new(config, socket, KnownPeers::new())
     }
 
     pub fn connect(&self, address: SocketAddr) -> Result<Connecting> {
@@ -75,14 +84,14 @@ impl Endpoint {
         self.inner
             .connect_with(config, address, self.config.server_name())
             .map_err(Into::into)
-            .map(Connecting::new_outbound)
+            .map(|connecting| Connecting::new_outbound(connecting, self.known_peers.clone()))
     }
 
     /// Open a probe connection that verifies `address` is reachable and the server's identity
     /// matches `peer_id`, without admitting the result as a peer.
     ///
-    /// Identity is enforced by the TLS verifier, so a successful connect means
-    /// the identity matched.
+    /// The TLS verifier checks a cert of a PeerId key against `peer_id`. A cert of a separate
+    /// key names no peer, so the caller looks up which one it stands for.
     pub fn connect_for_probe(
         &self,
         address: SocketAddr,
@@ -156,6 +165,7 @@ impl Endpoint {
     pub(crate) fn accept(&self) -> Accept<'_> {
         Accept {
             inner: self.inner.accept(),
+            known_peers: &self.known_peers,
         }
     }
 }
@@ -166,6 +176,7 @@ pin_project_lite::pin_project! {
     pub(crate) struct Accept<'a> {
         #[pin]
         inner: quinn::Accept<'a>,
+        known_peers: &'a KnownPeers,
     }
 }
 
@@ -173,10 +184,10 @@ impl Future for Accept<'_> {
     type Output = Option<Incoming>;
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.project()
-            .inner
-            .poll(ctx)
-            .map(|maybe_incoming| maybe_incoming.map(Incoming::new))
+        let this = self.project();
+        this.inner.poll(ctx).map(|maybe_incoming| {
+            maybe_incoming.map(|incoming| Incoming::new(incoming, this.known_peers.clone()))
+        })
     }
 }
 
@@ -188,11 +199,11 @@ impl Future for Accept<'_> {
 /// which is what begins the handshake.
 #[derive(Debug)]
 #[must_use = "an Incoming must be accepted, retried, or ignored"]
-pub(crate) struct Incoming(quinn::Incoming);
+pub(crate) struct Incoming(quinn::Incoming, KnownPeers);
 
 impl Incoming {
-    pub(crate) fn new(inner: quinn::Incoming) -> Self {
-        Self(inner)
+    pub(crate) fn new(inner: quinn::Incoming, known_peers: KnownPeers) -> Self {
+        Self(inner, known_peers)
     }
 
     /// The remote peer's UDP socket address.
@@ -231,7 +242,7 @@ impl Incoming {
         self.0
             .accept()
             .map_err(anyhow::Error::from)
-            .map(Connecting::new_inbound)
+            .map(|connecting| Connecting::new_inbound(connecting, self.1))
     }
 }
 
@@ -240,19 +251,28 @@ impl Incoming {
 pub(crate) struct Connecting {
     inner: quinn::Connecting,
     origin: ConnectionOrigin,
+    known_peers: KnownPeers,
 }
 
 impl Connecting {
-    pub(crate) fn new(inner: quinn::Connecting, origin: ConnectionOrigin) -> Self {
-        Self { inner, origin }
+    pub(crate) fn new(
+        inner: quinn::Connecting,
+        origin: ConnectionOrigin,
+        known_peers: KnownPeers,
+    ) -> Self {
+        Self {
+            inner,
+            origin,
+            known_peers,
+        }
     }
 
-    pub(crate) fn new_inbound(inner: quinn::Connecting) -> Self {
-        Self::new(inner, ConnectionOrigin::Inbound)
+    pub(crate) fn new_inbound(inner: quinn::Connecting, known_peers: KnownPeers) -> Self {
+        Self::new(inner, ConnectionOrigin::Inbound, known_peers)
     }
 
-    pub(crate) fn new_outbound(inner: quinn::Connecting) -> Self {
-        Self::new(inner, ConnectionOrigin::Outbound)
+    pub(crate) fn new_outbound(inner: quinn::Connecting, known_peers: KnownPeers) -> Self {
+        Self::new(inner, ConnectionOrigin::Outbound, known_peers)
     }
 }
 
@@ -263,7 +283,7 @@ impl Future for Connecting {
         Pin::new(&mut self.inner).poll(cx).map(|result| {
             result
                 .map_err(anyhow::Error::from)
-                .and_then(|connection| Connection::new(connection, self.origin))
+                .and_then(|connection| Connection::new(connection, self.origin, &self.known_peers))
                 .map_err(|e| anyhow::anyhow!("failed establishing {} connection: {e}", self.origin))
         })
     }

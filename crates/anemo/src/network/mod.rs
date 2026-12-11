@@ -1,9 +1,10 @@
 use crate::{
     config::EndpointConfig,
+    connection::Connection,
     endpoint::Endpoint,
     middleware::{add_extension::AddExtensionLayer, timeout},
     types::{Address, DisconnectReason, PeerEvent},
-    Config, PeerId, Request, Response, Result,
+    AuthPrivateKey, Config, ConnectionOrigin, PeerId, Request, Response, Result,
 };
 use anyhow::anyhow;
 use bytes::Bytes;
@@ -50,6 +51,9 @@ pub struct Builder {
     /// Ed25519 Private Key
     private_key: Option<[u8; 32]>,
 
+    /// Private Key to authenticate with, if not the Ed25519 one
+    auth_private_key: Option<AuthPrivateKey>,
+
     /// Layer to apply to all outbound requests
     outbound_request_layer: Option<OutboundRequestLayer>,
 }
@@ -86,6 +90,22 @@ impl Builder {
     /// The corresponding Public Key will be this node's [`PeerId`].
     pub fn private_key(mut self, private_key: [u8; 32]) -> Self {
         self.private_key = Some(private_key);
+        self
+    }
+
+    /// Set a Private Key to authenticate with that is separate from the Ed25519 one. The Ed25519
+    /// key stays the node's `PeerId`. The certificate of this key names no `PeerId`: a peer takes
+    /// it for whichever peer it has this key's [public key](AuthPrivateKey::public_key) on record
+    /// for. Once a peer records it for this node, it takes nothing else from this node, so set it
+    /// once peers have it on record. Optional.
+    ///
+    /// A node shows the certificate of this key to peers that list its scheme. The rest, like a
+    /// peer from before this, keep getting the Ed25519 certificate.
+    ///
+    /// Guard it like the Ed25519 key: it alone is enough to connect as this node to peers that
+    /// have it on record, until they record another one.
+    pub fn auth_private_key(mut self, auth_private_key: AuthPrivateKey) -> Self {
+        self.auth_private_key = Some(auth_private_key);
         self
     }
 
@@ -136,9 +156,11 @@ impl Builder {
         let endpoint_config = EndpointConfig::builder()
             .transport_config(config.transport_config())
             .key_exchange(config.key_exchange.unwrap_or_default())
+            .authentication(config.authentication.unwrap_or_default())
             .server_name(primary_server_name)
             .alternate_server_name(alternate_server_name)
             .private_key(private_key)
+            .auth_private_key(self.auth_private_key)
             .build()?;
 
         let addrs: Vec<_> = self.bind_address.to_socket_addrs()?.collect();
@@ -211,13 +233,13 @@ impl Builder {
             socket.recv_buffer_size()?
         };
 
-        let endpoint = Endpoint::new(endpoint_config, socket.into())?;
+        let known_peers = KnownPeers::new();
+        let endpoint = Endpoint::new(endpoint_config, socket.into(), known_peers.clone())?;
 
         let config = Arc::new(config);
         let endpoint = Arc::new(endpoint);
         let active_peers = ActivePeers::new(config.peer_event_broadcast_channel_capacity());
         let active_peers_ref = active_peers.downgrade();
-        let known_peers = KnownPeers::new();
 
         // Build the Outbound Request Layer
         let outbound_request_layer = {
@@ -272,12 +294,15 @@ impl Builder {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeOutcome {
-    /// The address was reachable and the server's identity matched the expected [`PeerId`].
+    /// The address was reachable and the server's identity matched the expected [`PeerId`]. If a
+    /// key is recorded for that peer, the server showed it.
     Reachable,
     /// A connection could not be established (e.g. no route, nothing listening).
     Unreachable,
     /// A connection was reached at the transport level but TLS verification failed — for a probe
-    /// with an explicit expected peer id, this means the server's identity did not match.
+    /// with an explicit expected peer id, this means the server's identity did not match. Also
+    /// when the server did not show the key recorded for that peer, or its key is on record for
+    /// another peer or for none.
     WrongIdentity,
     /// The address could not be resolved or used to initiate a connection.
     BadAddress,
@@ -315,6 +340,7 @@ impl Network {
             server_name: None,
             alternate_server_name: None,
             private_key: None,
+            auth_private_key: None,
             outbound_request_layer: None,
         }
     }
@@ -473,10 +499,22 @@ impl NetworkInner {
         };
 
         match tokio::time::timeout(self.config.connect_timeout(), connecting).await {
-            // TLS completed, including verifying the server's identity against `expected_peer_id`.
+            // TLS completed, including verifying a cert of a PeerId key against `expected_peer_id`.
             Ok(Ok(connection)) => {
+                // Same rules as for a peer we connect to.
+                let peer = Connection::new(
+                    connection.clone(),
+                    ConnectionOrigin::Outbound,
+                    &self.known_peers,
+                );
                 connection.close(0u32.into(), b"probe complete");
-                ProbeOutcome::Reachable
+                match peer.map(|peer| peer.peer_id()) {
+                    Ok(peer_id) if peer_id == expected_peer_id => ProbeOutcome::Reachable,
+                    peer_id => {
+                        trace!(%socket_addr, "probe: server stands for {peer_id:?}");
+                        ProbeOutcome::WrongIdentity
+                    }
+                }
             }
             Ok(Err(e)) => {
                 trace!(%socket_addr, "probe: connection failed: {e}");

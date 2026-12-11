@@ -1,6 +1,13 @@
-use crate::{error::AsStdError, PeerId};
+use crate::{
+    config::Authentication,
+    error::AsStdError,
+    types::{AuthPrivateKey, AuthPublicKey},
+    PeerId,
+};
 
 use anyhow::anyhow;
+use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_44_SIGNING};
+use bytes::Bytes;
 use quinn::crypto::{CryptoError, HmacKey};
 use rustls::client::danger::ServerCertVerified;
 use rustls::client::danger::ServerCertVerifier;
@@ -14,12 +21,34 @@ use rustls::server::danger::ClientCertVerified;
 use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
 
-static SUPPORTED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[webpki::aws_lc_rs::ED25519];
+static SUPPORTED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] =
+    &[webpki::aws_lc_rs::ED25519, webpki::aws_lc_rs::ML_DSA_44];
 
 static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: SUPPORTED_SIG_ALGS,
-    mapping: &[(rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS)],
+    mapping: &[
+        (
+            rustls::SignatureScheme::ED25519,
+            &[webpki::aws_lc_rs::ED25519],
+        ),
+        (
+            rustls::SignatureScheme::ML_DSA_44,
+            &[webpki::aws_lc_rs::ML_DSA_44],
+        ),
+    ],
 };
+
+/// What anemo took before ML-DSA-44, and all that a `PeerIdKey` node takes.
+static ED25519_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::aws_lc_rs::ED25519],
+    mapping: &[(
+        rustls::SignatureScheme::ED25519,
+        &[webpki::aws_lc_rs::ED25519],
+    )],
+};
+
+/// id-ml-dsa-44
+const ML_DSA_44_OID: &str = "2.16.840.1.101.3.4.3.17";
 
 /// Dedicated TLS server-name (SNI) used to mark probe connections.
 ///
@@ -31,6 +60,36 @@ pub(crate) const PROBE_SERVER_NAME: &str = "anemo-probe";
 #[derive(Clone, Debug)]
 pub(crate) struct CertVerifier {
     pub(crate) server_names: Vec<String>,
+    pub(crate) authentication: Authentication,
+}
+
+impl CertVerifier {
+    /// What we list in the handshake and take from a peer. A peer only shows the cert of its
+    /// separate key if the scheme of that key is listed. rustls does not hold a peer to the
+    /// list, so a `PeerIdKey` node also has to check the cert against it.
+    fn algorithms(&self) -> &'static WebPkiSupportedAlgorithms {
+        match self.authentication {
+            Authentication::SeparateKey => &SUPPORTED_ALGORITHMS,
+            Authentication::PeerIdKey => &ED25519_ALGORITHMS,
+        }
+    }
+
+    /// A cert has to be of a key we can tell a peer by before the handshake goes on, so a bad
+    /// one fails here and not on a connection that is already set up. Which peer a separate key
+    /// stands for is up to the records, once the handshake is done.
+    ///
+    /// `PeerIdKey` is the rollback, so a cert for a separate key must not get through there.
+    fn check_authentication(&self, end_entity: &CertificateDer) -> Result<(), rustls::Error> {
+        let separate_key = matches!(cert_key(end_entity)?, CertKey::Auth(_));
+        if self.authentication == Authentication::PeerIdKey && separate_key {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(AsStdError::from(
+                    anyhow!("invalid peer certificate: not for the PeerId key"),
+                )))),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A `ClientCertVerifier` that will ensure that every client provides a valid, expected
@@ -80,7 +139,7 @@ impl ClientCertVerifier for CertVerifier {
     //     .map(|_| ClientCertVerified::assertion())
     // }
 
-    // Verifies this is a valid ed25519 self-signed certificate
+    // Verifies this is a valid ed25519 or ML-DSA-44 self-signed certificate
     // 1. we prepare arguments for webpki's certificate verification (following the rustls implementation)
     //    placing the public key at the root of the certificate chain (as it should be for a self-signed certificate)
     // 2. we call webpki's certificate verification
@@ -98,7 +157,7 @@ impl ClientCertVerifier for CertVerifier {
 
         let verified_cert = cert
             .verify_for_usage(
-                SUPPORTED_SIG_ALGS,
+                self.algorithms().all,
                 &trustroots,
                 chain,
                 now,
@@ -107,6 +166,7 @@ impl ClientCertVerifier for CertVerifier {
                 None,
             )
             .map_err(pki_error)?;
+        self.check_authentication(end_entity)?;
 
         // Ensure the cert is valid for the network name
         let subject_name_refs = self
@@ -134,7 +194,7 @@ impl ClientCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, self.algorithms())
     }
 
     fn verify_tls13_signature(
@@ -143,16 +203,16 @@ impl ClientCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, self.algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SUPPORTED_ALGORITHMS.supported_schemes()
+        self.algorithms().supported_schemes()
     }
 }
 
 impl ServerCertVerifier for CertVerifier {
-    // Verifies this is a valid ed25519 self-signed certificate
+    // Verifies this is a valid ed25519 or ML-DSA-44 self-signed certificate
     // 1. we prepare arguments for webpki's certificate verification (following the rustls implementation)
     //    placing the public key at the root of the certificate chain (as it should be for a self-signed certificate)
     // 2. we call webpki's certificate verification
@@ -181,7 +241,7 @@ impl ServerCertVerifier for CertVerifier {
         // Step 2: call verification from webpki
         let verified_cert = cert
             .verify_for_usage(
-                SUPPORTED_SIG_ALGS,
+                self.algorithms().all,
                 &trustroots,
                 chain,
                 now,
@@ -190,6 +250,7 @@ impl ServerCertVerifier for CertVerifier {
                 None,
             )
             .map_err(pki_error)?;
+        self.check_authentication(end_entity)?;
 
         verified_cert
             .end_entity()
@@ -230,7 +291,7 @@ impl ServerCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, self.algorithms())
     }
 
     fn verify_tls13_signature(
@@ -239,11 +300,11 @@ impl ServerCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, self.algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SUPPORTED_ALGORITHMS.supported_schemes()
+        self.algorithms().supported_schemes()
     }
 }
 
@@ -264,19 +325,20 @@ impl ServerCertVerifier for ExpectedCertVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        // Step 1: Check this matches the key we expect
-        let peer_id = peer_id_from_certificate(end_entity)?;
-
-        if peer_id != self.1 {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::Other(rustls::OtherError(Arc::new(AsStdError::from(
-                    anyhow!(
-                        "invalid peer certificate: received {:?} instead of expected {:?}",
-                        peer_id,
-                        self.1,
-                    ),
-                )))),
-            ));
+        // Step 1: Check this matches the key we expect. A cert of a separate key names no
+        // PeerId, so which peer it stands for is checked against the records after the handshake.
+        if let CertKey::PeerId(peer_id) = cert_key(end_entity)? {
+            if peer_id != self.1 {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Other(rustls::OtherError(Arc::new(
+                        AsStdError::from(anyhow!(
+                            "invalid peer certificate: received {:?} instead of expected {:?}",
+                            peer_id,
+                            self.1,
+                        )),
+                    ))),
+                ));
+            }
         }
 
         // Delegate steps 2 and 3 to CertVerifier's impl
@@ -290,7 +352,7 @@ impl ServerCertVerifier for ExpectedCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, self.0.algorithms())
     }
 
     fn verify_tls13_signature(
@@ -299,11 +361,11 @@ impl ServerCertVerifier for ExpectedCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, self.0.algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SUPPORTED_ALGORITHMS.supported_schemes()
+        self.0.algorithms().supported_schemes()
     }
 }
 
@@ -353,11 +415,38 @@ fn pki_error(error: webpki::Error) -> rustls::Error {
 pub(crate) fn peer_id_from_certificate(
     certificate: &CertificateDer,
 ) -> Result<PeerId, rustls::Error> {
+    match cert_key(certificate)? {
+        CertKey::PeerId(peer_id) => Ok(peer_id),
+        CertKey::Auth(_) => Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Other(rustls::OtherError(Arc::new(AsStdError::from(
+                anyhow!("invalid peer certificate: not for a PeerId key"),
+            )))),
+        )),
+    }
+}
+
+/// The key of a peer's cert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CertKey {
+    /// Its PeerId key.
+    PeerId(PeerId),
+    /// A separate key. The cert names no PeerId, so it stands for the one peer that has this key
+    /// on record.
+    Auth(AuthPublicKey),
+}
+
+pub(crate) fn cert_key(certificate: &CertificateDer) -> Result<CertKey, rustls::Error> {
     use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 
-    let cert = X509Certificate::from_der(certificate.as_ref())
-        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    let spki = cert.1.public_key();
+    let bad_encoding = rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding);
+    let Ok((&[], cert)) = X509Certificate::from_der(certificate.as_ref()) else {
+        return Err(bad_encoding);
+    };
+    let spki = cert.public_key();
+    if let Some(auth_public_key) = AuthPublicKey::from_spki(spki) {
+        return Ok(CertKey::Auth(auth_public_key));
+    }
+
     let public_key_bytes =
         <ed25519::pkcs8::PublicKeyBytes as pkcs8::DecodePublicKey>::from_public_key_der(spki.raw)
             .map_err(|e| {
@@ -366,9 +455,49 @@ pub(crate) fn peer_id_from_certificate(
             )))
         })?;
 
-    let peer_id = PeerId(public_key_bytes.to_bytes());
+    Ok(CertKey::PeerId(PeerId(public_key_bytes.to_bytes())))
+}
 
-    Ok(peer_id)
+impl AuthPrivateKey {
+    /// The public key that peers record in
+    /// [`PeerInfo::auth_public_key`](crate::types::PeerInfo::auth_public_key).
+    pub fn public_key(&self) -> AuthPublicKey {
+        match self {
+            Self::MlDsa44(seed) => {
+                let keypair = ml_dsa_44_keypair(seed);
+                AuthPublicKey::MlDsa44(Bytes::copy_from_slice(keypair.public_key().as_ref()))
+            }
+        }
+    }
+
+    /// What a peer has to list in the handshake to be shown this key's cert.
+    pub(crate) fn scheme(&self) -> rustls::SignatureScheme {
+        match self {
+            Self::MlDsa44(_) => rustls::SignatureScheme::ML_DSA_44,
+        }
+    }
+}
+
+// The 32 bytes are the FIPS 204 seed, so other tools get the same key from them.
+pub(crate) fn ml_dsa_44_keypair(seed: &[u8; 32]) -> PqdsaKeyPair {
+    PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, seed).unwrap()
+}
+
+impl AuthPublicKey {
+    /// The key of a cert, if it is of a scheme we take for a separate key.
+    fn from_spki(spki: &x509_parser::x509::SubjectPublicKeyInfo) -> Option<Self> {
+        // As strict as the PeerId path: no parameters and no unused bits.
+        if spki.algorithm.parameters.is_some() || spki.subject_public_key.unused_bits != 0 {
+            return None;
+        }
+        let key = spki.subject_public_key.data.as_ref();
+        match spki.algorithm.algorithm.to_id_string().as_str() {
+            // The raw 1312 bytes only. aws-lc-rs also takes a key inside a second
+            // SubjectPublicKeyInfo.
+            ML_DSA_44_OID if key.len() == 1312 => Some(Self::MlDsa44(Bytes::copy_from_slice(key))),
+            _ => None,
+        }
+    }
 }
 
 /// quinn-proto only implements [`HmacKey`] for ring's key if both backends are on, so wrap ours.
@@ -434,5 +563,74 @@ mod tests {
             token[0] ^= 1;
             assert!(key.verify(connection_id, &token).is_err());
         }
+    }
+
+    /// Peers record this key, so what a private key gives can't change between releases.
+    #[test]
+    fn auth_public_key_is_stable() {
+        let AuthPublicKey::MlDsa44(public_key) = AuthPrivateKey::MlDsa44([7; 32]).public_key();
+        assert_eq!(public_key.len(), 1312);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &public_key);
+        assert_eq!(
+            hex::encode(digest),
+            "86c769d3b468de487eb9a09f242f7fa0b997a07ef4ded49627e7bf9539f28b62"
+        );
+    }
+
+    /// A separate key is read as strictly as a PeerId key: nothing next to the algorithm and no
+    /// unused bits in the key.
+    #[test]
+    fn separate_key_has_to_be_plainly_encoded() {
+        use x509_parser::{prelude::FromDer, x509::SubjectPublicKeyInfo};
+
+        let key = |spki: &[u8]| {
+            AuthPublicKey::from_spki(&SubjectPublicKeyInfo::from_der(spki).unwrap().1)
+        };
+        let ml_dsa_44 = |head: &[u8]| [head, &[6; 1312]].concat();
+        let oid = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+        ];
+        let plain = ml_dsa_44(
+            &[
+                &[0x30, 0x82, 0x05, 0x32, 0x30, 0x0b][..],
+                &oid,
+                &[0x03, 0x82, 0x05, 0x21, 0],
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            key(&plain),
+            Some(AuthPublicKey::MlDsa44(Bytes::from_static(&[6; 1312])))
+        );
+
+        // A NULL after the algorithm.
+        let parameters = [
+            &[0x30, 0x82, 0x05, 0x34, 0x30, 0x0d][..],
+            &oid,
+            &[0x05, 0x00, 0x03, 0x82, 0x05, 0x21, 0],
+        ];
+        assert_eq!(key(&ml_dsa_44(&parameters.concat())), None);
+
+        let mut unused_bits = plain.clone();
+        unused_bits[21] = 1;
+        assert_eq!(key(&unused_bits), None);
+
+        // The key inside a second SubjectPublicKeyInfo, which aws-lc-rs would also take.
+        let wrapped = [
+            &[0x30, 0x82, 0x05, 0x48, 0x30, 0x0b][..],
+            &oid,
+            &[0x03, 0x82, 0x05, 0x37, 0],
+            &plain,
+        ];
+        assert_eq!(key(&wrapped.concat()), None);
+
+        // An Ed25519 key is a PeerId key.
+        let ed25519 = [
+            &[
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0,
+            ][..],
+            &[6; 32],
+        ];
+        assert_eq!(key(&ed25519.concat()), None);
     }
 }

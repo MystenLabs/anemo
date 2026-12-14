@@ -1,4 +1,7 @@
-use crate::{config::EndpointConfig, connection::Connection, ConnectionOrigin, PeerId, Result};
+use crate::{
+    config::EndpointConfig, connection::Connection, crypto::CertKey, ConnectionOrigin, KnownPeers,
+    PeerId, Result,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{
@@ -52,19 +55,52 @@ impl Endpoint {
         Self::new(config, socket)
     }
 
+    #[cfg(test)]
     pub fn connect(&self, address: SocketAddr) -> Result<Connecting> {
         self.connect_with_client_config(self.config.client_config().clone(), address)
     }
 
+    /// `peer_id_cert_only` keeps the cert of our separate key back, for a peer that refused it.
     pub fn connect_with_expected_peer_id(
         &self,
         address: SocketAddr,
         peer_id: PeerId,
+        peer_id_cert_only: bool,
     ) -> Result<Connecting> {
         let config = self
             .config
-            .client_config_with_expected_server_identity(peer_id);
+            .client_config_with_expected_server_identity(peer_id, peer_id_cert_only);
         self.connect_with_client_config(config, address)
+    }
+
+    /// Dials `address` without an expected peer. We list the scheme of separate keys once any
+    /// peer has one on record, so a peer we have no record for may still show the cert of its
+    /// own separate key, which no record here ties to a peer. Then dial again listing only the
+    /// scheme of the PeerId key.
+    pub(crate) async fn connect_unpinned(
+        &self,
+        address: SocketAddr,
+        peer_id_cert_only: bool,
+    ) -> Result<Connection> {
+        let origin = ConnectionOrigin::Outbound;
+        let config = self
+            .config
+            .client_config_for_unknown_peer(peer_id_cert_only);
+        let connection = self
+            .inner
+            .connect_with(config, address, self.config.server_name())?
+            .await
+            .map_err(|e| anyhow::anyhow!("failed establishing {origin} connection: {e}"))?;
+
+        let cert_key = Connection::try_cert_key(&connection)?;
+        if matches!(cert_key, CertKey::PeerId(_))
+            || self.known_peers().peer_id_for(&cert_key).is_ok()
+        {
+            return Connection::new(connection, origin, self.known_peers());
+        }
+        connection.close(0u32.into(), b"no record for this key");
+        let config = self.config.client_config_for_peer_id_key(peer_id_cert_only);
+        self.connect_with_client_config(config, address)?.await
     }
 
     fn connect_with_client_config(
@@ -75,14 +111,13 @@ impl Endpoint {
         self.inner
             .connect_with(config, address, self.config.server_name())
             .map_err(Into::into)
-            .map(Connecting::new_outbound)
+            .map(|connecting| Connecting::new_outbound(connecting, self.known_peers().clone()))
     }
 
     /// Open a probe connection that verifies `address` is reachable and the server's identity
     /// matches `peer_id`, without admitting the result as a peer.
     ///
-    /// Identity is enforced by the TLS verifier, so a successful connect means
-    /// the identity matched.
+    /// The TLS verifier checks against the records that the server's cert stands for `peer_id`.
     pub fn connect_for_probe(
         &self,
         address: SocketAddr,
@@ -105,6 +140,11 @@ impl Endpoint {
 
     pub fn config(&self) -> &EndpointConfig {
         &self.config
+    }
+
+    /// Which peer a connection is with depends on its cert and these records.
+    pub(crate) fn known_peers(&self) -> &KnownPeers {
+        self.config.known_peers()
     }
 
     /// Close all of this endpoint's connections immediately and cease accepting new connections.
@@ -156,6 +196,7 @@ impl Endpoint {
     pub(crate) fn accept(&self) -> Accept<'_> {
         Accept {
             inner: self.inner.accept(),
+            known_peers: self.known_peers(),
         }
     }
 }
@@ -166,6 +207,7 @@ pin_project_lite::pin_project! {
     pub(crate) struct Accept<'a> {
         #[pin]
         inner: quinn::Accept<'a>,
+        known_peers: &'a KnownPeers,
     }
 }
 
@@ -173,10 +215,10 @@ impl Future for Accept<'_> {
     type Output = Option<Incoming>;
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.project()
-            .inner
-            .poll(ctx)
-            .map(|maybe_incoming| maybe_incoming.map(Incoming::new))
+        let this = self.project();
+        this.inner.poll(ctx).map(|maybe_incoming| {
+            maybe_incoming.map(|incoming| Incoming::new(incoming, this.known_peers.clone()))
+        })
     }
 }
 
@@ -188,11 +230,11 @@ impl Future for Accept<'_> {
 /// which is what begins the handshake.
 #[derive(Debug)]
 #[must_use = "an Incoming must be accepted, retried, or ignored"]
-pub(crate) struct Incoming(quinn::Incoming);
+pub(crate) struct Incoming(quinn::Incoming, KnownPeers);
 
 impl Incoming {
-    pub(crate) fn new(inner: quinn::Incoming) -> Self {
-        Self(inner)
+    pub(crate) fn new(inner: quinn::Incoming, known_peers: KnownPeers) -> Self {
+        Self(inner, known_peers)
     }
 
     /// The remote peer's UDP socket address.
@@ -231,7 +273,7 @@ impl Incoming {
         self.0
             .accept()
             .map_err(anyhow::Error::from)
-            .map(Connecting::new_inbound)
+            .map(|connecting| Connecting::new_inbound(connecting, self.1))
     }
 }
 
@@ -240,19 +282,28 @@ impl Incoming {
 pub(crate) struct Connecting {
     inner: quinn::Connecting,
     origin: ConnectionOrigin,
+    known_peers: KnownPeers,
 }
 
 impl Connecting {
-    pub(crate) fn new(inner: quinn::Connecting, origin: ConnectionOrigin) -> Self {
-        Self { inner, origin }
+    pub(crate) fn new(
+        inner: quinn::Connecting,
+        origin: ConnectionOrigin,
+        known_peers: KnownPeers,
+    ) -> Self {
+        Self {
+            inner,
+            origin,
+            known_peers,
+        }
     }
 
-    pub(crate) fn new_inbound(inner: quinn::Connecting) -> Self {
-        Self::new(inner, ConnectionOrigin::Inbound)
+    pub(crate) fn new_inbound(inner: quinn::Connecting, known_peers: KnownPeers) -> Self {
+        Self::new(inner, ConnectionOrigin::Inbound, known_peers)
     }
 
-    pub(crate) fn new_outbound(inner: quinn::Connecting) -> Self {
-        Self::new(inner, ConnectionOrigin::Outbound)
+    pub(crate) fn new_outbound(inner: quinn::Connecting, known_peers: KnownPeers) -> Self {
+        Self::new(inner, ConnectionOrigin::Outbound, known_peers)
     }
 }
 
@@ -263,7 +314,7 @@ impl Future for Connecting {
         Pin::new(&mut self.inner).poll(cx).map(|result| {
             result
                 .map_err(anyhow::Error::from)
-                .and_then(|connection| Connection::new(connection, self.origin))
+                .and_then(|connection| Connection::new(connection, self.origin, &self.known_peers))
                 .map_err(|e| anyhow::anyhow!("failed establishing {} connection: {e}", self.origin))
         })
     }

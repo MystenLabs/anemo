@@ -1,11 +1,12 @@
 use super::inbound_rate_limit::InboundIpRateLimiter;
 use super::request_handler::InboundRequestHandler;
 use crate::{
-    config::Config,
+    config::{Authentication, Config},
     connection::Connection,
+    crypto::CertKey,
     endpoint::{Connecting, Endpoint, Incoming},
     types::{Address, DisconnectReason, PeerAffinity, PeerEvent, PeerInfo},
-    ConnectionOrigin, PeerId, Request, Response, Result,
+    AuthPublicKey, ConnectionOrigin, PeerId, Request, Response, Result,
 };
 use bytes::Bytes;
 use std::{
@@ -19,7 +20,7 @@ use tokio::{
     task::JoinSet,
 };
 use tower::util::BoxCloneService;
-use tracing::{debug, info, instrument, trace};
+use tracing::{debug, info, instrument, trace, warn};
 
 #[derive(Debug)]
 pub enum ConnectionManagerRequest {
@@ -126,11 +127,18 @@ impl ConnectionManager {
             tokio::time::interval(self.config.connectivity_check_interval() + jitter);
 
         let mut shutdown_notifier = None;
+        let auth_keys_changed = self.known_peers.auth_keys_changed.clone();
 
         loop {
             tokio::select! {
                 now = interval.tick() => {
                     self.handle_connectivity_check(now.into_std());
+                }
+                // Also redials the peers whose connections the new keys drop, not at the next
+                // check. Which of two simultaneous dials survives does not depend on the keys,
+                // so the one kept may be one they drop.
+                () = auth_keys_changed.notified() => {
+                    self.handle_connectivity_check(std::time::Instant::now());
                 }
                 maybe_request = self.mailbox.recv() => {
                     // Once all handles to the ConnectionManager's mailbox have been dropped this
@@ -374,6 +382,20 @@ impl ConnectionManager {
             target_peer_id,
         }: ConnectingOutput,
     ) {
+        // The peer decides how long the wire handshake takes, so look its cert up again here, in
+        // case its records changed meanwhile, before it can stand in for a connection we have.
+        let connecting_result = connecting_result.and_then(|connection| {
+            let stands_for = self.known_peers.peer_id_for(connection.cert_key());
+            if stands_for.as_ref().ok() == Some(&connection.peer_id()) {
+                return Ok(connection);
+            }
+            connection.close();
+            Err(anyhow::anyhow!(
+                "cert of peer {} no longer stands for it",
+                connection.peer_id()
+            ))
+        });
+
         match connecting_result {
             Ok(new_connection) => {
                 let peer_id = new_connection.peer_id();
@@ -392,6 +414,23 @@ impl ConnectionManager {
                 if let Some(oneshot) = maybe_oneshot {
                     let _ = oneshot.send(Err(e));
                 }
+            }
+        }
+    }
+
+    /// Records changed after a connection was set up apply to that connection too. This runs
+    /// right after each change, on this task, so it also catches a connection admitted after the
+    /// check in `handle_connecting_result` but before the change.
+    fn drop_connections_with_stale_certs(&mut self) {
+        for peer_id in self.active_peers.peers() {
+            let Some(connection) = self.active_peers.get(&peer_id) else {
+                continue;
+            };
+            let stands_for = self.known_peers.peer_id_for(connection.cert_key());
+            if stands_for.as_ref().ok() != Some(&peer_id) {
+                info!(%peer_id, "dropping connection: its cert no longer stands for it");
+                self.active_peers
+                    .remove(&peer_id, DisconnectReason::Requested);
             }
         }
     }
@@ -439,6 +478,8 @@ impl ConnectionManager {
                 // Dialing is in progress
                 Err(oneshot::error::TryRecvError::Empty) => true,
             });
+
+        self.drop_connections_with_stale_certs();
 
         let eligible: Vec<_> = {
             let active_peers = self.active_peers.inner();
@@ -518,15 +559,15 @@ impl ConnectionManager {
     ) -> ConnectingOutput {
         let fut = async {
             let socket_addr = target_address.resolve().await?;
-
-            let connection = if let Some(peer_id) = peer_id {
-                endpoint.connect_with_expected_peer_id(socket_addr, peer_id)
-            } else {
-                endpoint.connect(socket_addr)
-            }?
-            .await?;
-
-            super::wire::handshake(connection).await
+            match Self::dial(&endpoint, socket_addr, peer_id, false).await {
+                // The peer asked for the cert of our separate key and has no record of it, like
+                // when its records trail ours. The cert of our PeerId key it takes as long as it
+                // has no key on record for us.
+                Err(e) if Self::refused_our_separate_key(&e) => {
+                    Self::dial(&endpoint, socket_addr, peer_id, true).await
+                }
+                result => result,
+            }
         };
 
         let connecting_result = tokio::time::timeout(config.connect_timeout(), fut)
@@ -540,6 +581,48 @@ impl ConnectionManager {
             target_address: Some(target_address),
             target_peer_id: peer_id,
         }
+    }
+
+    async fn dial(
+        endpoint: &Endpoint,
+        socket_addr: std::net::SocketAddr,
+        peer_id: Option<PeerId>,
+        peer_id_cert_only: bool,
+    ) -> Result<Connection> {
+        let connection = match peer_id {
+            Some(peer_id) => {
+                endpoint
+                    .connect_with_expected_peer_id(socket_addr, peer_id, peer_id_cert_only)?
+                    .await?
+            }
+            None => {
+                endpoint
+                    .connect_unpinned(socket_addr, peer_id_cert_only)
+                    .await?
+            }
+        };
+
+        // The TLS verifier held the cert to `peer_id`, but the records may have changed
+        // before the connection looked it up again.
+        if let Some(peer_id) = peer_id {
+            if connection.peer_id() != peer_id {
+                return Err(anyhow::anyhow!(
+                    "expected peer {peer_id}, connected to {}",
+                    connection.peer_id()
+                ));
+            }
+        }
+
+        super::wire::handshake(connection).await
+    }
+
+    /// The peer closes right after the handshake, so we see it in the wire handshake.
+    fn refused_our_separate_key(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<quinn::ConnectionError>(),
+            Some(quinn::ConnectionError::ApplicationClosed(close))
+                if close.error_code == crate::connection::NO_RECORD_FOR_KEY
+        )
     }
 }
 
@@ -786,11 +869,122 @@ impl ActivePeersInner {
 
 /// A handle that keeps all the peers which we have registered and are known to us.
 #[derive(Clone, Debug, Default)]
-pub struct KnownPeers(Arc<RwLock<HashMap<PeerId, PeerInfo>>>);
+pub struct KnownPeers {
+    peers: Arc<RwLock<HashMap<PeerId, PeerInfo>>>,
+    // Apart from `peers`, so a `PeerInfo` rebuilt on an address change can't drop the key its
+    // peer has to authenticate with.
+    auth_keys: Arc<RwLock<HashMap<PeerId, AuthPublicKey>>>,
+    // `Authentication::PeerIdKey` rolls back to before separate keys, so they are kept but not
+    // used.
+    ignore_auth_keys: bool,
+    // The node these records are for, and the separate key it shows, if any.
+    node: Option<(PeerId, Option<AuthPublicKey>)>,
+    // Wakes the connection manager to drop connections whose cert the new keys no longer take.
+    // `notify_one` keeps a permit, so a change made while the manager is busy is not missed.
+    pub(crate) auth_keys_changed: Arc<tokio::sync::Notify>,
+}
 
 impl KnownPeers {
     pub fn new() -> Self {
         Default::default()
+    }
+
+    pub(crate) fn for_authentication(authentication: Authentication) -> Self {
+        Self {
+            ignore_auth_keys: authentication == Authentication::PeerIdKey,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn for_node(
+        authentication: Authentication,
+        peer_id: PeerId,
+        auth_key: Option<AuthPublicKey>,
+    ) -> Self {
+        Self {
+            node: Some((peer_id, auth_key)),
+            ..Self::for_authentication(authentication)
+        }
+    }
+
+    /// Sets the keys peers authenticate with next to their `PeerId` key (see
+    /// [`AuthPrivateKey::public_key`](crate::AuthPrivateKey::public_key)), replacing all keys set
+    /// before. Inserting or removing a peer's [`PeerInfo`] leaves its key as it is.
+    ///
+    /// A peer with a key here has to show it: the certificate of its `PeerId` key alone is
+    /// refused. A certificate of a separate key names no peer, so it stands for the peer that has
+    /// that key here. Each key has to be one its peer proved it holds, for example with a proof of
+    /// possession when it was registered, or a peer could claim another's key and be credited
+    /// with its connections. A key set for two peers, a key of the wrong length or a peer listed
+    /// twice is refused, and then nothing changes.
+    ///
+    /// If the key set for this node is not the one it shows, or it shows none, this logs a
+    /// warning: peers that use the same record turn the node away. `PeerIdKey` peers ignore it.
+    ///
+    /// New connections follow the keys right away. A connection already open is dropped as soon
+    /// as the network sees the change, if its certificate no longer stands for its peer.
+    pub fn set_auth_keys(
+        &self,
+        auth_keys: impl IntoIterator<Item = (PeerId, AuthPublicKey)>,
+    ) -> Result<()> {
+        let mut new = HashMap::new();
+        for (peer_id, key) in auth_keys {
+            if !key.has_valid_length() {
+                return Err(anyhow::anyhow!(
+                    "key for peer {peer_id} has the wrong length"
+                ));
+            }
+            if new.values().any(|other| *other == key) {
+                return Err(anyhow::anyhow!(
+                    "key for peer {peer_id} is set for another peer"
+                ));
+            }
+            if new.insert(peer_id, key).is_some() {
+                return Err(anyhow::anyhow!("peer {peer_id} is listed twice"));
+            }
+        }
+        // Both ends only log the refusals at debug.
+        if let Some((peer_id, shown)) = &self.node {
+            let recorded = new.get(peer_id);
+            if recorded.is_some() && recorded != shown.as_ref() {
+                warn!(
+                    %peer_id,
+                    "this node does not show the key on record for it, so peers that use that \
+                     record turn it away"
+                );
+            }
+        }
+        *self.auth_keys.write().unwrap() = new;
+        self.auth_keys_changed.notify_one();
+        Ok(())
+    }
+
+    /// The key set for `peer_id` with [`set_auth_keys`](Self::set_auth_keys).
+    pub fn auth_key(&self, peer_id: &PeerId) -> Option<AuthPublicKey> {
+        self.auth_keys.read().unwrap().get(peer_id).cloned()
+    }
+
+    /// The keys peers have to authenticate with, none with `Authentication::PeerIdKey`.
+    fn recorded_keys(
+        &self,
+    ) -> Option<std::sync::RwLockReadGuard<'_, HashMap<PeerId, AuthPublicKey>>> {
+        (!self.ignore_auth_keys).then(|| self.auth_keys.read().unwrap())
+    }
+
+    pub(crate) fn recorded_key(&self, peer_id: &PeerId) -> Option<AuthPublicKey> {
+        self.recorded_keys()?.get(peer_id).cloned()
+    }
+
+    pub(crate) fn has_auth_key_besides(&self, own_peer_id: &PeerId) -> bool {
+        self.recorded_keys()
+            .is_some_and(|keys| keys.keys().any(|peer_id| peer_id != own_peer_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_auth_key(&self, peer_id: PeerId, key: AuthPublicKey) {
+        let mut auth_keys = self.auth_keys.read().unwrap().clone();
+        auth_keys.insert(peer_id, key);
+        self.set_auth_keys(auth_keys).unwrap();
     }
 
     pub fn remove(&self, peer_id: &PeerId) -> Option<PeerInfo> {
@@ -807,6 +1001,31 @@ impl KnownPeers {
 
     pub fn get_all(&self) -> Vec<PeerInfo> {
         self.inner().values().cloned().collect()
+    }
+
+    /// The peer a cert of `key` stands for. A PeerId key stands for its own peer, unless that
+    /// peer has a key on record: its PeerId key alone would then still be enough to connect as
+    /// it. A separate key stands for the peer that has it on record, and for no one if none does.
+    pub(crate) fn peer_id_for(&self, key: &CertKey) -> Result<PeerId> {
+        let recorded_keys = self.recorded_keys();
+        let recorded_keys = recorded_keys.as_deref();
+        match key {
+            CertKey::PeerId(peer_id) => {
+                if recorded_keys.is_some_and(|keys| keys.contains_key(peer_id)) {
+                    return Err(anyhow::anyhow!(
+                        "peer {peer_id} did not show the key recorded for it"
+                    ));
+                }
+                Ok(*peer_id)
+            }
+            // `set_auth_keys` keeps each key to one peer.
+            CertKey::Auth(key) => recorded_keys
+                .into_iter()
+                .flatten()
+                .find(|(_, recorded)| *recorded == key)
+                .map(|(peer_id, _)| *peer_id)
+                .ok_or_else(|| anyhow::anyhow!("no peer has this key on record")),
+        }
     }
 
     pub fn insert(&self, peer_info: PeerInfo) -> Option<PeerInfo> {
@@ -827,11 +1046,11 @@ impl KnownPeers {
     }
 
     fn inner(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PeerId, PeerInfo>> {
-        self.0.read().unwrap()
+        self.peers.read().unwrap()
     }
 
     fn inner_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<PeerId, PeerInfo>> {
-        self.0.write().unwrap()
+        self.peers.write().unwrap()
     }
 }
 
@@ -839,6 +1058,76 @@ impl KnownPeers {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn key(byte: u8) -> AuthPublicKey {
+        AuthPublicKey::MlDsa44(Bytes::from(vec![byte; 1312]))
+    }
+
+    #[test]
+    fn cert_stands_for_the_peer_that_has_its_key_on_record() {
+        let known_peers = KnownPeers::new();
+        let (peer_id, other) = (PeerId([1; 32]), PeerId([2; 32]));
+        let stands_for = |cert_key| known_peers.peer_id_for(&cert_key).ok();
+
+        // With nothing on record, a separate key could be anyone's.
+        assert_eq!(stands_for(CertKey::PeerId(peer_id)), Some(peer_id));
+        assert_eq!(stands_for(CertKey::Auth(key(3))), None);
+
+        known_peers.set_auth_keys([(peer_id, key(3))]).unwrap();
+        assert_eq!(stands_for(CertKey::Auth(key(3))), Some(peer_id));
+        // The peer showed the cert of its PeerId key.
+        assert_eq!(stands_for(CertKey::PeerId(peer_id)), None);
+        assert_eq!(stands_for(CertKey::PeerId(other)), Some(other));
+
+        // Rebuilding the peer's record, like on an address change, keeps its key.
+        known_peers.insert(PeerInfo {
+            peer_id,
+            affinity: PeerAffinity::Allowed,
+            address: vec![],
+        });
+        known_peers.remove(&peer_id);
+        assert_eq!(stands_for(CertKey::Auth(key(3))), Some(peer_id));
+
+        // Keys are replaced as a whole.
+        known_peers.set_auth_keys([(other, key(3))]).unwrap();
+        assert_eq!(stands_for(CertKey::Auth(key(3))), Some(other));
+        assert_eq!(stands_for(CertKey::PeerId(peer_id)), Some(peer_id));
+    }
+
+    #[test]
+    fn set_auth_keys_refuses_keys_it_could_not_tell_apart_or_match() {
+        let known_peers = KnownPeers::new();
+        let (peer_id, other) = (PeerId([1; 32]), PeerId([2; 32]));
+        known_peers.set_auth_keys([(peer_id, key(3))]).unwrap();
+
+        for auth_keys in [
+            vec![(peer_id, key(4)), (other, key(4))],
+            vec![(peer_id, key(4)), (peer_id, key(5))],
+            // Like a key in a SubjectPublicKeyInfo.
+            vec![(peer_id, AuthPublicKey::MlDsa44(Bytes::from(vec![4; 1334])))],
+        ] {
+            known_peers.set_auth_keys(auth_keys).unwrap_err();
+        }
+        assert_eq!(known_peers.auth_key(&peer_id), Some(key(3)));
+        assert_eq!(known_peers.auth_key(&other), None);
+    }
+
+    /// `PeerIdKey` is the rollback, so it goes back to taking every peer by its PeerId key.
+    #[test]
+    fn peer_id_key_authentication_ignores_auth_keys() {
+        let known_peers = KnownPeers::for_authentication(Authentication::PeerIdKey);
+        let (peer_id, other) = (PeerId([1; 32]), PeerId([2; 32]));
+        known_peers.set_auth_keys([(peer_id, key(3))]).unwrap();
+
+        assert_eq!(known_peers.auth_key(&peer_id), Some(key(3)));
+        assert_eq!(known_peers.recorded_key(&peer_id), None);
+        assert!(!known_peers.has_auth_key_besides(&other));
+        assert_eq!(
+            known_peers.peer_id_for(&CertKey::PeerId(peer_id)).ok(),
+            Some(peer_id)
+        );
+        assert!(known_peers.peer_id_for(&CertKey::Auth(key(3))).is_err());
+    }
 
     #[test]
     fn backoff() {

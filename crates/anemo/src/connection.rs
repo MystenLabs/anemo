@@ -1,4 +1,4 @@
-use crate::{ConnectionOrigin, PeerId, Result};
+use crate::{crypto::CertKey, ConnectionOrigin, KnownPeers, PeerId, Result};
 use quinn::{ConnectionError, RecvStream};
 use quinn_proto::ConnectionStats;
 use rustls::pki_types::CertificateDer;
@@ -11,10 +11,16 @@ use std::{
 };
 use tracing::trace;
 
+/// Close code for a dialer that showed the cert of a separate key no record here has. It dials
+/// again showing only the cert of its PeerId key.
+pub(crate) const NO_RECORD_FOR_KEY: quinn::VarInt = quinn::VarInt::from_u32(1);
+
 #[derive(Clone)]
 pub(crate) struct Connection {
     inner: quinn::Connection,
     peer_id: PeerId,
+    // Key of the cert the peer showed, which the records tie to `peer_id`
+    cert_key: CertKey,
     origin: ConnectionOrigin,
 
     // Time that the connection was established
@@ -22,18 +28,28 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    pub fn new(inner: quinn::Connection, origin: ConnectionOrigin) -> Result<Self> {
-        let peer_id = Self::try_peer_id(&inner)?;
+    pub fn new(
+        inner: quinn::Connection,
+        origin: ConnectionOrigin,
+        known_peers: &KnownPeers,
+    ) -> Result<Self> {
+        let cert_key = Self::try_cert_key(&inner)?;
+        let peer_id = known_peers.peer_id_for(&cert_key).inspect_err(|_| {
+            if origin == ConnectionOrigin::Inbound && matches!(cert_key, CertKey::Auth(_)) {
+                inner.close(NO_RECORD_FOR_KEY, b"no record for this key");
+            }
+        })?;
         Ok(Self {
             inner,
             peer_id,
+            cert_key,
             origin,
             time_established: std::time::Instant::now(),
         })
     }
 
     /// Try to query Cryptographic identity of the peer
-    fn try_peer_id(connection: &quinn::Connection) -> Result<PeerId> {
+    pub(crate) fn try_cert_key(connection: &quinn::Connection) -> Result<CertKey> {
         // Query the certificate chain provided by a [TLS
         // Connection](https://docs.rs/rustls/0.20.4/rustls/enum.Connection.html#method.peer_certificates).
         // The first cert in the chain is guaranteed to be the peer
@@ -43,14 +59,19 @@ impl Connection {
             .downcast::<Vec<CertificateDer>>()
             .unwrap()[0];
 
-        let peer_id = crate::crypto::peer_id_from_certificate(peer_cert)?;
+        let cert_key = crate::crypto::cert_key(peer_cert)?;
 
-        Ok(peer_id)
+        Ok(cert_key)
     }
 
     /// PeerId of the Remote Peer
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// Key the Remote Peer authenticated with
+    pub fn cert_key(&self) -> &CertKey {
+        &self.cert_key
     }
 
     /// Origin of the Connection

@@ -1,9 +1,11 @@
 mod address;
+mod auth_key;
 mod peer_id;
 pub mod request;
 pub mod response;
 
 pub use address::Address;
+pub use auth_key::{AuthPrivateKey, AuthPublicKey};
 pub use peer_id::{ConnectionOrigin, Direction, PeerId};
 
 pub use http::Extensions;

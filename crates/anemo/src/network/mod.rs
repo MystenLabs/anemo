@@ -96,11 +96,12 @@ impl Builder {
     /// Set a Private Key to authenticate with that is separate from the Ed25519 one. The Ed25519
     /// key stays the node's `PeerId`. The certificate of this key names no `PeerId`: a peer takes
     /// it for whichever peer it has this key's [public key](AuthPrivateKey::public_key) on record
-    /// for. Once a peer records it for this node, it takes nothing else from this node, so set it
-    /// once peers have it on record. Optional.
+    /// for, and once it has, it takes nothing else from this node. Optional.
     ///
-    /// A node shows the certificate of this key to peers that list its scheme. The rest, like a
-    /// peer from before this, keep getting the Ed25519 certificate.
+    /// The node shows the certificate of this key once [`KnownPeers::set_auth_keys`] sets the
+    /// public key for the node itself, and then only to peers that list its scheme. The rest,
+    /// like a peer from before this, keep getting the Ed25519 certificate. So the key can be set
+    /// ahead of time, and the node switches when its records do.
     ///
     /// Guard it like the Ed25519 key: it alone is enough to connect as this node to peers that
     /// have it on record, until they record another one.
@@ -233,8 +234,8 @@ impl Builder {
             socket.recv_buffer_size()?
         };
 
-        let known_peers = KnownPeers::new();
-        let endpoint = Endpoint::new(endpoint_config, socket.into(), known_peers.clone())?;
+        let known_peers = endpoint_config.known_peers().clone();
+        let endpoint = Endpoint::new(endpoint_config, socket.into())?;
 
         let config = Arc::new(config);
         let endpoint = Arc::new(endpoint);

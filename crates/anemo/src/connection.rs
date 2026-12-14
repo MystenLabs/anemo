@@ -41,7 +41,7 @@ impl Connection {
     }
 
     /// Try to query Cryptographic identity of the peer
-    fn try_cert_key(connection: &quinn::Connection) -> Result<CertKey> {
+    pub(crate) fn try_cert_key(connection: &quinn::Connection) -> Result<CertKey> {
         // Query the certificate chain provided by a [TLS
         // Connection](https://docs.rs/rustls/0.20.4/rustls/enum.Connection.html#method.peer_certificates).
         // The first cert in the chain is guaranteed to be the peer

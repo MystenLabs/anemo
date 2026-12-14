@@ -1,5 +1,6 @@
 use crate::{
-    config::EndpointConfig, connection::Connection, ConnectionOrigin, KnownPeers, PeerId, Result,
+    config::EndpointConfig, connection::Connection, crypto::CertKey, ConnectionOrigin, KnownPeers,
+    PeerId, Result,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,16 +24,10 @@ pub(crate) struct Endpoint {
     inner: quinn::Endpoint,
     local_addr: RwLock<SocketAddr>,
     config: EndpointConfig,
-    // Which peer a connection is with depends on its cert and these records
-    known_peers: KnownPeers,
 }
 
 impl Endpoint {
-    pub fn new(
-        config: EndpointConfig,
-        socket: std::net::UdpSocket,
-        known_peers: KnownPeers,
-    ) -> Result<Self> {
+    pub fn new(config: EndpointConfig, socket: std::net::UdpSocket) -> Result<Self> {
         let local_addr = socket.local_addr()?.pipe(RwLock::new);
         let server_config = config.server_config().clone();
         let endpoint = quinn::Endpoint::new(
@@ -46,7 +41,6 @@ impl Endpoint {
             inner: endpoint,
             local_addr,
             config,
-            known_peers,
         };
 
         Ok(endpoint)
@@ -58,9 +52,10 @@ impl Endpoint {
         addr: A,
     ) -> Result<Self> {
         let socket = std::net::UdpSocket::bind(addr.into())?;
-        Self::new(config, socket, KnownPeers::new())
+        Self::new(config, socket)
     }
 
+    #[cfg(test)]
     pub fn connect(&self, address: SocketAddr) -> Result<Connecting> {
         self.connect_with_client_config(self.config.client_config().clone(), address)
     }
@@ -76,6 +71,33 @@ impl Endpoint {
         self.connect_with_client_config(config, address)
     }
 
+    /// Dials `address` without an expected peer. We list the scheme of separate keys once any
+    /// peer has one on record, so a peer we have no record for may still show the cert of its
+    /// own separate key, which no record here ties to a peer. Then dial again listing only the
+    /// scheme of the PeerId key.
+    pub(crate) async fn connect_unpinned(&self, address: SocketAddr) -> Result<Connection> {
+        let origin = ConnectionOrigin::Outbound;
+        let connection = self
+            .inner
+            .connect_with(
+                self.config.client_config().clone(),
+                address,
+                self.config.server_name(),
+            )?
+            .await
+            .map_err(|e| anyhow::anyhow!("failed establishing {origin} connection: {e}"))?;
+
+        let cert_key = Connection::try_cert_key(&connection)?;
+        if matches!(cert_key, CertKey::PeerId(_))
+            || self.known_peers().peer_id_for(&cert_key).is_ok()
+        {
+            return Connection::new(connection, origin, self.known_peers());
+        }
+        connection.close(0u32.into(), b"no record for this key");
+        self.connect_with_client_config(self.config.client_config_for_peer_id_key(), address)?
+            .await
+    }
+
     fn connect_with_client_config(
         &self,
         config: quinn::ClientConfig,
@@ -84,14 +106,13 @@ impl Endpoint {
         self.inner
             .connect_with(config, address, self.config.server_name())
             .map_err(Into::into)
-            .map(|connecting| Connecting::new_outbound(connecting, self.known_peers.clone()))
+            .map(|connecting| Connecting::new_outbound(connecting, self.known_peers().clone()))
     }
 
     /// Open a probe connection that verifies `address` is reachable and the server's identity
     /// matches `peer_id`, without admitting the result as a peer.
     ///
-    /// The TLS verifier checks a cert of a PeerId key against `peer_id`. A cert of a separate
-    /// key names no peer, so the caller looks up which one it stands for.
+    /// The TLS verifier checks against the records that the server's cert stands for `peer_id`.
     pub fn connect_for_probe(
         &self,
         address: SocketAddr,
@@ -114,6 +135,11 @@ impl Endpoint {
 
     pub fn config(&self) -> &EndpointConfig {
         &self.config
+    }
+
+    /// Which peer a connection is with depends on its cert and these records.
+    pub(crate) fn known_peers(&self) -> &KnownPeers {
+        self.config.known_peers()
     }
 
     /// Close all of this endpoint's connections immediately and cease accepting new connections.
@@ -165,7 +191,7 @@ impl Endpoint {
     pub(crate) fn accept(&self) -> Accept<'_> {
         Accept {
             inner: self.inner.accept(),
-            known_peers: &self.known_peers,
+            known_peers: self.known_peers(),
         }
     }
 }

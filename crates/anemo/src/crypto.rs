@@ -2,7 +2,7 @@ use crate::{
     config::Authentication,
     error::AsStdError,
     types::{AuthPrivateKey, AuthPublicKey},
-    PeerId,
+    KnownPeers, PeerId,
 };
 
 use anyhow::anyhow;
@@ -50,6 +50,9 @@ static ED25519_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
 /// id-ml-dsa-44
 const ML_DSA_44_OID: &str = "2.16.840.1.101.3.4.3.17";
 
+/// FIPS 204
+const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
+
 /// Dedicated TLS server-name (SNI) used to mark probe connections.
 ///
 /// A probe verifies that an address is reachable and that the server's cryptographic identity
@@ -61,17 +64,37 @@ pub(crate) const PROBE_SERVER_NAME: &str = "anemo-probe";
 pub(crate) struct CertVerifier {
     pub(crate) server_names: Vec<String>,
     pub(crate) authentication: Authentication,
+    pub(crate) known_peers: KnownPeers,
+    /// Ours
+    pub(crate) peer_id: PeerId,
 }
 
 impl CertVerifier {
-    /// What we list in the handshake and take from a peer. A peer only shows the cert of its
-    /// separate key if the scheme of that key is listed. rustls does not hold a peer to the
-    /// list, so a `PeerIdKey` node also has to check the cert against it.
+    /// What we take from a peer. rustls does not hold a peer to the schemes we list, so a
+    /// `PeerIdKey` node also has to check the cert against these.
     fn algorithms(&self) -> &'static WebPkiSupportedAlgorithms {
         match self.authentication {
             Authentication::SeparateKey => &SUPPORTED_ALGORITHMS,
             Authentication::PeerIdKey => &ED25519_ALGORITHMS,
         }
+    }
+
+    /// What we list in the handshake. A peer only shows the cert of its separate key if we list
+    /// its scheme, and we only take that cert for a peer with the key on record. So we list it
+    /// only if some peer other than us has a key on record, or on a dial, the peer dialed. Then
+    /// a node without records, like a CLI or a full node that knows a peer only by address,
+    /// still gets the cert of the peer's PeerId key, which it takes.
+    fn schemes(&self, expected: Option<&PeerId>) -> Vec<rustls::SignatureScheme> {
+        let records = match expected {
+            Some(peer_id) => self.known_peers.recorded_key(peer_id).is_some(),
+            None => self.known_peers.has_auth_key_besides(&self.peer_id),
+        };
+        let algorithms = if records {
+            self.algorithms()
+        } else {
+            &ED25519_ALGORITHMS
+        };
+        algorithms.supported_schemes()
     }
 
     /// A cert has to be of a key we can tell a peer by before the handshake goes on, so a bad
@@ -207,7 +230,7 @@ impl ClientCertVerifier for CertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms().supported_schemes()
+        self.schemes(None)
     }
 }
 
@@ -304,7 +327,7 @@ impl ServerCertVerifier for CertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms().supported_schemes()
+        self.schemes(None)
     }
 }
 
@@ -325,20 +348,20 @@ impl ServerCertVerifier for ExpectedCertVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        // Step 1: Check this matches the key we expect. A cert of a separate key names no
-        // PeerId, so which peer it stands for is checked against the records after the handshake.
-        if let CertKey::PeerId(peer_id) = cert_key(end_entity)? {
-            if peer_id != self.1 {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::Other(rustls::OtherError(Arc::new(
-                        AsStdError::from(anyhow!(
-                            "invalid peer certificate: received {:?} instead of expected {:?}",
-                            peer_id,
-                            self.1,
-                        )),
-                    ))),
-                ));
-            }
+        // Step 1: Check this stands for the peer we expect. A cert of a separate key names no
+        // PeerId, so the records say whose it is. Checking it here stops the handshake before we
+        // send our own cert to a server we did not mean to reach.
+        let peer_id = self
+            .0
+            .known_peers
+            .peer_id_for(&cert_key(end_entity)?)
+            .map_err(|e| invalid_certificate(anyhow!("invalid peer certificate: {e}")))?;
+        if peer_id != self.1 {
+            return Err(invalid_certificate(anyhow!(
+                "invalid peer certificate: received {:?} instead of expected {:?}",
+                peer_id,
+                self.1,
+            )));
         }
 
         // Delegate steps 2 and 3 to CertVerifier's impl
@@ -365,7 +388,55 @@ impl ServerCertVerifier for ExpectedCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.algorithms().supported_schemes()
+        self.0.schemes(Some(&self.1))
+    }
+}
+
+/// Lists and takes only the scheme of the PeerId key. A dial to an unknown peer falls back to it
+/// when the peer showed the cert of a separate key that no record here ties to a peer. The cert
+/// of a PeerId key can't stand in for a peer with a key on record, so the fallback is no
+/// downgrade.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerIdKeyCertVerifier(pub(crate) CertVerifier);
+
+impl ServerCertVerifier for PeerIdKeyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if !matches!(cert_key(end_entity)?, CertKey::PeerId(_)) {
+            return Err(invalid_certificate(anyhow!(
+                "invalid peer certificate: not for the PeerId key"
+            )));
+        }
+        self.0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &ED25519_ALGORITHMS)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &ED25519_ALGORITHMS)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        ED25519_ALGORITHMS.supported_schemes()
     }
 }
 
@@ -410,6 +481,12 @@ fn pki_error(error: webpki::Error) -> rustls::Error {
             )))
         }
     }
+}
+
+fn invalid_certificate(error: anyhow::Error) -> rustls::Error {
+    rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+        Arc::new(AsStdError::from(error)),
+    )))
 }
 
 pub(crate) fn peer_id_from_certificate(
@@ -459,8 +536,8 @@ pub(crate) fn cert_key(certificate: &CertificateDer) -> Result<CertKey, rustls::
 }
 
 impl AuthPrivateKey {
-    /// The public key that peers record in
-    /// [`PeerInfo::auth_public_key`](crate::types::PeerInfo::auth_public_key).
+    /// The public key peers set for this node with
+    /// [`KnownPeers::set_auth_keys`](crate::KnownPeers::set_auth_keys).
     pub fn public_key(&self) -> AuthPublicKey {
         match self {
             Self::MlDsa44(seed) => {
@@ -484,6 +561,14 @@ pub(crate) fn ml_dsa_44_keypair(seed: &[u8; 32]) -> PqdsaKeyPair {
 }
 
 impl AuthPublicKey {
+    /// Whether it has the length of its scheme. A key of another length, like one recorded in
+    /// another encoding, would never match a cert and lock its peer out.
+    pub(crate) fn has_valid_length(&self) -> bool {
+        match self {
+            Self::MlDsa44(key) => key.len() == ML_DSA_44_PUBLIC_KEY_LEN,
+        }
+    }
+
     /// The key of a cert, if it is of a scheme we take for a separate key.
     fn from_spki(spki: &x509_parser::x509::SubjectPublicKeyInfo) -> Option<Self> {
         // As strict as the PeerId path: no parameters and no unused bits.
@@ -494,7 +579,9 @@ impl AuthPublicKey {
         match spki.algorithm.algorithm.to_id_string().as_str() {
             // The raw 1312 bytes only. aws-lc-rs also takes a key inside a second
             // SubjectPublicKeyInfo.
-            ML_DSA_44_OID if key.len() == 1312 => Some(Self::MlDsa44(Bytes::copy_from_slice(key))),
+            ML_DSA_44_OID if key.len() == ML_DSA_44_PUBLIC_KEY_LEN => {
+                Some(Self::MlDsa44(Bytes::copy_from_slice(key)))
+            }
             _ => None,
         }
     }

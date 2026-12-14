@@ -1,6 +1,6 @@
 use crate::{
     crypto::{CertVerifier, ExpectedCertVerifier, PeerIdKeyCertVerifier, PROBE_SERVER_NAME},
-    AuthPrivateKey, AuthPublicKey, KnownPeers, PeerId, Result,
+    AuthPrivateKey, KnownPeers, PeerId, Result,
 };
 use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair};
 use pkcs8::EncodePrivateKey;
@@ -459,9 +459,8 @@ pub enum KeyExchange {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum Authentication {
-    /// Take the certificate of a separate key from peers that have it on record, and show ours
-    /// once it is on record for this node, to peers that list its scheme. Everyone else gets the
-    /// certificate of the `PeerId` key.
+    /// Take the certificate of a separate key from peers that have it on record, and show ours to
+    /// peers that list its scheme. Everyone else gets the certificate of the `PeerId` key.
     #[default]
     SeparateKey,
     /// What anemo did before: the certificate of the `PeerId` key only, even with an
@@ -495,23 +494,30 @@ pub(crate) struct CertifiedKeys {
     auth: Option<(ShowAuthCert, Arc<CertifiedKey>)>,
 }
 
+impl CertifiedKeys {
+    fn peer_id_only(&self) -> Self {
+        Self {
+            peer_id: self.peer_id.clone(),
+            auth: None,
+        }
+    }
+}
+
 /// When we show the cert of our separate key in place of the one of our PeerId key.
 #[derive(Clone, Debug)]
 pub(crate) struct ShowAuthCert {
     /// What a peer has to list. A peer that does not list it would fail on the cert.
     scheme: SignatureScheme,
-    public_key: AuthPublicKey,
-    peer_id: PeerId,
-    known_peers: KnownPeers,
 }
 
 impl ShowAuthCert {
-    /// To a peer that lists the scheme, and only once our key is on record for us. A peer without
-    /// our key on record refuses the cert and still takes the one of our PeerId key, so with
-    /// records that change together, like at an epoch change, we switch when the peers do.
+    /// To a peer that lists the scheme, whatever our own records say, so they can't keep us from
+    /// a peer whose records got to our key first. A peer that dials us by PeerId lists it only
+    /// if it has our key on record. Any other may list it without, and then refuses the cert:
+    /// a dial from it falls back to a dial listing only the PeerId scheme, and a dial from us
+    /// to one showing only the cert of our PeerId key.
     fn to(&self, sigschemes: &[SignatureScheme]) -> bool {
         sigschemes.contains(&self.scheme)
-            && self.known_peers.recorded_key(&self.peer_id).as_ref() == Some(&self.public_key)
     }
 }
 
@@ -663,21 +669,22 @@ impl EndpointConfigBuilder {
         let transport_config = Arc::new(self.transport_config.unwrap_or_default());
         let crypto_provider = crypto_provider(self.key_exchange.unwrap_or_default());
         let authentication = self.authentication.unwrap_or_default();
-        let known_peers = KnownPeers::for_authentication(authentication);
         let (peer_id_cert, _) = Self::generate_cert(&keypair, &primary_server_name);
         let peer_id = crate::crypto::peer_id_from_certificate(&peer_id_cert).unwrap();
-        let auth = self
+        let auth_private_key = self
             .auth_private_key
-            .filter(|_| authentication == Authentication::SeparateKey)
-            .map(|auth_private_key| {
-                let show = ShowAuthCert {
-                    scheme: auth_private_key.scheme(),
-                    public_key: auth_private_key.public_key(),
-                    peer_id,
-                    known_peers: known_peers.clone(),
-                };
-                (auth_private_key, show)
-            });
+            .filter(|_| authentication == Authentication::SeparateKey);
+        let known_peers = KnownPeers::for_node(
+            authentication,
+            peer_id,
+            auth_private_key.as_ref().map(AuthPrivateKey::public_key),
+        );
+        let auth = auth_private_key.map(|auth_private_key| {
+            let show = ShowAuthCert {
+                scheme: auth_private_key.scheme(),
+            };
+            (auth_private_key, show)
+        });
 
         let cert_verifier = Arc::new(CertVerifier {
             server_names: vec![primary_server_name.clone()],
@@ -962,12 +969,19 @@ impl EndpointConfig {
         &self.quinn_client_config
     }
 
+    /// `peer_id_cert_only` keeps the cert of our separate key back, for a peer that refused it.
     fn client_config_with_verifier(
         &self,
         verifier: impl ServerCertVerifier + 'static,
+        peer_id_cert_only: bool,
     ) -> quinn::ClientConfig {
+        let certs = if peer_id_cert_only {
+            Arc::new(self.client_certs.peer_id_only())
+        } else {
+            self.client_certs.clone()
+        };
         let client_crypto = EndpointConfigBuilder::client_crypto(
-            self.client_certs.clone(),
+            certs,
             Arc::new(verifier),
             self.crypto_provider.clone(),
         )
@@ -983,29 +997,45 @@ impl EndpointConfig {
     pub fn client_config_with_expected_server_identity(
         &self,
         peer_id: PeerId,
+        peer_id_cert_only: bool,
     ) -> quinn::ClientConfig {
-        self.client_config_with_verifier(ExpectedCertVerifier(
-            self.cert_verifier(self.server_name()),
-            peer_id,
-        ))
+        self.client_config_with_verifier(
+            ExpectedCertVerifier(self.cert_verifier(self.server_name()), peer_id),
+            peer_id_cert_only,
+        )
+    }
+
+    /// Client config for a dial to an unknown peer.
+    pub(crate) fn client_config_for_unknown_peer(
+        &self,
+        peer_id_cert_only: bool,
+    ) -> quinn::ClientConfig {
+        if !peer_id_cert_only {
+            return self.client_config().clone();
+        }
+        self.client_config_with_verifier(self.cert_verifier(self.server_name()), true)
     }
 
     /// Client config for a dial to an unknown peer that lists only the scheme of the PeerId key,
     /// so the peer shows the cert of that key.
-    pub(crate) fn client_config_for_peer_id_key(&self) -> quinn::ClientConfig {
-        self.client_config_with_verifier(PeerIdKeyCertVerifier(
-            self.cert_verifier(self.server_name()),
-        ))
+    pub(crate) fn client_config_for_peer_id_key(
+        &self,
+        peer_id_cert_only: bool,
+    ) -> quinn::ClientConfig {
+        self.client_config_with_verifier(
+            PeerIdKeyCertVerifier(self.cert_verifier(self.server_name())),
+            peer_id_cert_only,
+        )
     }
 
     /// Client config for a probe connection: verifies the server's identity matches `peer_id` and
     /// uses the dedicated probe server-name so the server can recognize and decline the probe (see
     /// [`PROBE_SERVER_NAME`]). The probe must also pass `PROBE_SERVER_NAME` as the SNI when dialing.
     pub fn client_config_for_probe(&self, peer_id: PeerId) -> quinn::ClientConfig {
-        self.client_config_with_verifier(ExpectedCertVerifier(
-            self.cert_verifier(PROBE_SERVER_NAME),
-            peer_id,
-        ))
+        self.client_config_with_verifier(
+            ExpectedCertVerifier(self.cert_verifier(PROBE_SERVER_NAME), peer_id),
+            false,
+        )
     }
 
     #[cfg(test)]
@@ -1095,9 +1125,6 @@ mod tests {
             let auth = self.auth_private_key.as_ref().map(|auth_private_key| {
                 let show = ShowAuthCert {
                     scheme: auth_private_key.scheme(),
-                    public_key: auth_private_key.public_key(),
-                    peer_id: self.peer_id(),
-                    known_peers: self.known_peers.clone(),
                 };
                 (auth_private_key, show)
             });
@@ -1456,26 +1483,25 @@ mod tests {
         assert_eq!(listed_dialing(&other), [ED25519]);
     }
 
-    /// Until our key is on record for us, peers would refuse its cert, so we show the one of
-    /// our PeerId key.
+    /// Our own records don't decide whether we show the cert of our separate key, so they may
+    /// trail those of a peer that has our key on record, whoever dials.
     #[test]
-    fn separate_key_cert_is_shown_once_on_record_for_us() {
+    fn separate_key_cert_is_shown_before_our_records_have_it() {
         let provider = crypto_provider(Hybrid);
-        let (client, server) = (Node::with_auth_key(), Node::with_auth_key());
-        client.record(&[&client, &server]);
-        server.record(&[&client]);
+        let (node, peer) = (Node::with_auth_key(), Node::with_auth_key());
+        peer.record(&[&node, &peer]);
 
-        // New configs each time, so nothing resumes.
-        let seen = || {
-            cert_keys(
-                &client.client(provider.clone()),
-                &server.server(provider.clone()),
-            )
-        };
-        assert_eq!(seen(), [server.peer_id_cert_key(), client.auth_cert_key()]);
+        let [server_seen, client_seen] = cert_keys(
+            &peer.client(provider.clone()),
+            &node.server(provider.clone()),
+        );
+        assert_eq!(server_seen, node.auth_cert_key());
+        assert_eq!(client_seen, peer.peer_id_cert_key());
 
-        server.record(&[&client, &server]);
-        assert_eq!(seen(), [server.auth_cert_key(), client.auth_cert_key()]);
+        let [server_seen, client_seen] =
+            cert_keys(&node.client(provider.clone()), &peer.server(provider));
+        assert_eq!(server_seen, peer.peer_id_cert_key());
+        assert_eq!(client_seen, node.auth_cert_key());
     }
 
     #[test]

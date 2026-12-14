@@ -20,7 +20,7 @@ use tokio::{
     task::JoinSet,
 };
 use tower::util::BoxCloneService;
-use tracing::{debug, info, instrument, trace};
+use tracing::{debug, info, instrument, trace, warn};
 
 #[derive(Debug)]
 pub enum ConnectionManagerRequest {
@@ -134,8 +134,11 @@ impl ConnectionManager {
                 now = interval.tick() => {
                     self.handle_connectivity_check(now.into_std());
                 }
+                // Also redials the peers whose connections the new keys drop, not at the next
+                // check. Which of two simultaneous dials survives does not depend on the keys,
+                // so the one kept may be one they drop.
                 () = auth_keys_changed.notified() => {
-                    self.drop_connections_with_stale_certs();
+                    self.handle_connectivity_check(std::time::Instant::now());
                 }
                 maybe_request = self.mailbox.recv() => {
                     // Once all handles to the ConnectionManager's mailbox have been dropped this
@@ -556,28 +559,15 @@ impl ConnectionManager {
     ) -> ConnectingOutput {
         let fut = async {
             let socket_addr = target_address.resolve().await?;
-
-            let connection = match peer_id {
-                Some(peer_id) => {
-                    endpoint
-                        .connect_with_expected_peer_id(socket_addr, peer_id)?
-                        .await?
+            match Self::dial(&endpoint, socket_addr, peer_id, false).await {
+                // The peer asked for the cert of our separate key and has no record of it, like
+                // when its records trail ours. The cert of our PeerId key it takes as long as it
+                // has no key on record for us.
+                Err(e) if Self::refused_our_separate_key(&e) => {
+                    Self::dial(&endpoint, socket_addr, peer_id, true).await
                 }
-                None => endpoint.connect_unpinned(socket_addr).await?,
-            };
-
-            // The TLS verifier held the cert to `peer_id`, but the records may have changed
-            // before the connection looked it up again.
-            if let Some(peer_id) = peer_id {
-                if connection.peer_id() != peer_id {
-                    return Err(anyhow::anyhow!(
-                        "expected peer {peer_id}, connected to {}",
-                        connection.peer_id()
-                    ));
-                }
+                result => result,
             }
-
-            super::wire::handshake(connection).await
         };
 
         let connecting_result = tokio::time::timeout(config.connect_timeout(), fut)
@@ -591,6 +581,48 @@ impl ConnectionManager {
             target_address: Some(target_address),
             target_peer_id: peer_id,
         }
+    }
+
+    async fn dial(
+        endpoint: &Endpoint,
+        socket_addr: std::net::SocketAddr,
+        peer_id: Option<PeerId>,
+        peer_id_cert_only: bool,
+    ) -> Result<Connection> {
+        let connection = match peer_id {
+            Some(peer_id) => {
+                endpoint
+                    .connect_with_expected_peer_id(socket_addr, peer_id, peer_id_cert_only)?
+                    .await?
+            }
+            None => {
+                endpoint
+                    .connect_unpinned(socket_addr, peer_id_cert_only)
+                    .await?
+            }
+        };
+
+        // The TLS verifier held the cert to `peer_id`, but the records may have changed
+        // before the connection looked it up again.
+        if let Some(peer_id) = peer_id {
+            if connection.peer_id() != peer_id {
+                return Err(anyhow::anyhow!(
+                    "expected peer {peer_id}, connected to {}",
+                    connection.peer_id()
+                ));
+            }
+        }
+
+        super::wire::handshake(connection).await
+    }
+
+    /// The peer closes right after the handshake, so we see it in the wire handshake.
+    fn refused_our_separate_key(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<quinn::ConnectionError>(),
+            Some(quinn::ConnectionError::ApplicationClosed(close))
+                if close.error_code == crate::connection::NO_RECORD_FOR_KEY
+        )
     }
 }
 
@@ -845,6 +877,8 @@ pub struct KnownPeers {
     // `Authentication::PeerIdKey` rolls back to before separate keys, so they are kept but not
     // used.
     ignore_auth_keys: bool,
+    // The node these records are for, and the separate key it shows, if any.
+    node: Option<(PeerId, Option<AuthPublicKey>)>,
     // Wakes the connection manager to drop connections whose cert the new keys no longer take.
     // `notify_one` keeps a permit, so a change made while the manager is busy is not missed.
     pub(crate) auth_keys_changed: Arc<tokio::sync::Notify>,
@@ -862,6 +896,17 @@ impl KnownPeers {
         }
     }
 
+    pub(crate) fn for_node(
+        authentication: Authentication,
+        peer_id: PeerId,
+        auth_key: Option<AuthPublicKey>,
+    ) -> Self {
+        Self {
+            node: Some((peer_id, auth_key)),
+            ..Self::for_authentication(authentication)
+        }
+    }
+
     /// Sets the keys peers authenticate with next to their `PeerId` key (see
     /// [`AuthPrivateKey::public_key`](crate::AuthPrivateKey::public_key)), replacing all keys set
     /// before. Inserting or removing a peer's [`PeerInfo`] leaves its key as it is.
@@ -873,9 +918,8 @@ impl KnownPeers {
     /// with its connections. A key set for two peers, a key of the wrong length or a peer listed
     /// twice is refused, and then nothing changes.
     ///
-    /// Include this node's own key. A node shows the certificate of its separate key only once
-    /// that key is set for itself here, so it switches along with peers whose records change at
-    /// the same time.
+    /// If the key set for this node is not the one it shows, or it shows none, this logs a
+    /// warning: peers that use the same record turn the node away. `PeerIdKey` peers ignore it.
     ///
     /// New connections follow the keys right away. A connection already open is dropped as soon
     /// as the network sees the change, if its certificate no longer stands for its peer.
@@ -897,6 +941,17 @@ impl KnownPeers {
             }
             if new.insert(peer_id, key).is_some() {
                 return Err(anyhow::anyhow!("peer {peer_id} is listed twice"));
+            }
+        }
+        // Both ends only log the refusals at debug.
+        if let Some((peer_id, shown)) = &self.node {
+            let recorded = new.get(peer_id);
+            if recorded.is_some() && recorded != shown.as_ref() {
+                warn!(
+                    %peer_id,
+                    "this node does not show the key on record for it, so peers that use that \
+                     record turn it away"
+                );
             }
         }
         *self.auth_keys.write().unwrap() = new;

@@ -11,6 +11,10 @@ use std::{
 };
 use tracing::trace;
 
+/// Close code for a dialer that showed the cert of a separate key no record here has. It dials
+/// again showing only the cert of its PeerId key.
+pub(crate) const NO_RECORD_FOR_KEY: quinn::VarInt = quinn::VarInt::from_u32(1);
+
 #[derive(Clone)]
 pub(crate) struct Connection {
     inner: quinn::Connection,
@@ -30,7 +34,11 @@ impl Connection {
         known_peers: &KnownPeers,
     ) -> Result<Self> {
         let cert_key = Self::try_cert_key(&inner)?;
-        let peer_id = known_peers.peer_id_for(&cert_key)?;
+        let peer_id = known_peers.peer_id_for(&cert_key).inspect_err(|_| {
+            if origin == ConnectionOrigin::Inbound && matches!(cert_key, CertKey::Auth(_)) {
+                inner.close(NO_RECORD_FOR_KEY, b"no record for this key");
+            }
+        })?;
         Ok(Self {
             inner,
             peer_id,

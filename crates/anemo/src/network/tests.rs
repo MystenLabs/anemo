@@ -1189,6 +1189,45 @@ async fn records_changed_later_drop_an_open_connection_right_away() -> Result<()
     Ok(())
 }
 
+/// A peer we dial whose connection a record change drops is dialed again right away, with the
+/// certs the new records ask for.
+#[tokio::test]
+async fn records_changed_later_redial_a_dropped_peer_right_away() -> Result<()> {
+    use crate::types::{DisconnectReason, PeerAffinity, PeerEvent::*, PeerInfo};
+
+    let _guard = crate::init_tracing_for_testing();
+
+    let network_1 = build_network_with_config(Config {
+        connectivity_check_interval_ms: Some(60_000),
+        ..Default::default()
+    })?;
+    let (network_2, key_2) = build_network_with_auth_key(Config::default())?;
+    let mut subscriber_1 = network_1.subscribe()?.0;
+
+    // Network 1 has no records yet, so peer 2 shows the cert of its PeerId key.
+    network_1
+        .connect_with_peer_id(network_2.local_addr(), network_2.peer_id())
+        .await?;
+    assert_eq!(NewPeer(network_2.peer_id()), subscriber_1.recv().await?);
+    // Only now, so the first connectivity check, right at start, does not dial it as well.
+    network_1.known_peers().insert(PeerInfo {
+        peer_id: network_2.peer_id(),
+        affinity: PeerAffinity::High,
+        address: vec![network_2.local_addr().into()],
+    });
+
+    record_auth_key(&network_1, network_2.peer_id(), &key_2);
+    for event in [
+        LostPeer(network_2.peer_id(), DisconnectReason::Requested),
+        NewPeer(network_2.peer_id()),
+    ] {
+        let received = tokio::time::timeout(Duration::from_secs(2), subscriber_1.recv()).await;
+        assert_eq!(received.unwrap()?, event);
+    }
+
+    Ok(())
+}
+
 /// A dial by address redials in full after records change, in both directions, so it does not
 /// reuse a cert the records no longer take.
 #[tokio::test]
@@ -1243,6 +1282,81 @@ async fn dial_by_address_to_an_unrecorded_keyed_peer() -> Result<()> {
         network_1.connect(network_3.local_addr()).await?,
         network_3.peer_id()
     );
+
+    Ok(())
+}
+
+/// Dials each way, by PeerId and by address.
+async fn connect_both_ways(a: &Network, b: &Network) -> Result<()> {
+    for (from, to) in [(a, b), (b, a)] {
+        from.connect_with_peer_id(to.local_addr(), to.peer_id())
+            .await?;
+        from.disconnect(to.peer_id())?;
+        assert_eq!(from.connect(to.local_addr()).await?, to.peer_id());
+        from.disconnect(to.peer_id())?;
+    }
+    Ok(())
+}
+
+/// A node whose records don't have its own key yet, like one still catching up to the epoch
+/// that recorded it, connects to a peer that has its key on record.
+#[tokio::test]
+async fn node_whose_records_trail_a_peer_connects_to_it() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let (node, key) = build_network_with_auth_key(Config::default())?;
+    node.known_peers().set_auth_keys([])?;
+    let peer = build_network()?;
+    record_auth_key(&peer, node.peer_id(), &key);
+
+    connect_both_ways(&node, &peer).await
+}
+
+/// Each node lists the scheme of separate keys, for a third peer's key, but has no record of the
+/// other's. The cert of the dialer's separate key is refused, and it dials again with the cert
+/// of its PeerId key.
+#[tokio::test]
+async fn keyed_nodes_without_each_others_records_connect() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let (network_1, _) = build_network_with_auth_key(Config::default())?;
+    let (network_2, _) = build_network_with_auth_key(Config::default())?;
+    for network in [&network_1, &network_2] {
+        record_auth_key(network, PeerId([1; 32]), &unheld_key(1));
+    }
+
+    connect_both_ways(&network_1, &network_2).await
+}
+
+/// Keys given to the builder hold from the first connection, and keys `set_auth_keys` would
+/// refuse fail `start`.
+#[tokio::test]
+async fn builder_auth_keys_hold_from_the_start() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let peer = build_network()?;
+    let builder = || {
+        Network::bind("localhost:0")
+            .random_private_key()
+            .server_name("test")
+    };
+    let network = builder()
+        .auth_keys([(peer.peer_id(), unheld_key(1))])
+        .start(echo_service())?;
+
+    peer.connect_with_peer_id(network.local_addr(), network.peer_id())
+        .await
+        .unwrap_err();
+    assert!(network.peers().is_empty());
+
+    let one_key_twice = [
+        (PeerId([1; 32]), unheld_key(1)),
+        (PeerId([2; 32]), unheld_key(1)),
+    ];
+    assert!(builder()
+        .auth_keys(one_key_twice)
+        .start(echo_service())
+        .is_err());
 
     Ok(())
 }

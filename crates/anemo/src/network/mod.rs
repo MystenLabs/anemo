@@ -4,7 +4,7 @@ use crate::{
     endpoint::Endpoint,
     middleware::{add_extension::AddExtensionLayer, timeout},
     types::{Address, DisconnectReason, PeerEvent},
-    AuthPrivateKey, Config, ConnectionOrigin, PeerId, Request, Response, Result,
+    AuthPrivateKey, AuthPublicKey, Config, ConnectionOrigin, PeerId, Request, Response, Result,
 };
 use anyhow::anyhow;
 use bytes::Bytes;
@@ -54,6 +54,8 @@ pub struct Builder {
     /// Private Key to authenticate with, if not the Ed25519 one
     auth_private_key: Option<AuthPrivateKey>,
 
+    auth_keys: Option<Vec<(PeerId, AuthPublicKey)>>,
+
     /// Layer to apply to all outbound requests
     outbound_request_layer: Option<OutboundRequestLayer>,
 }
@@ -98,15 +100,31 @@ impl Builder {
     /// it for whichever peer it has this key's [public key](AuthPrivateKey::public_key) on record
     /// for, and once it has, it takes nothing else from this node. Optional.
     ///
-    /// The node shows the certificate of this key once [`KnownPeers::set_auth_keys`] sets the
-    /// public key for the node itself, and then only to peers that list its scheme. The rest,
-    /// like a peer from before this, keep getting the Ed25519 certificate. So the key can be set
-    /// ahead of time, and the node switches when its records do.
+    /// The node shows the certificate of this key to peers that list its scheme, which a peer
+    /// does once it has keys on record (see [`KnownPeers::set_auth_keys`]). The rest, like a peer
+    /// from before this, keep getting the Ed25519 certificate. A peer that lists it without this
+    /// key on record refuses it, and the dial falls back to the Ed25519 certificate. So the key
+    /// can be set ahead of time, and peers take it once they record it.
+    ///
+    /// A peer with a key on record for this node takes no other, so rotating it takes a restart
+    /// with the new key once peers record it.
     ///
     /// Guard it like the Ed25519 key: it alone is enough to connect as this node to peers that
     /// have it on record, until they record another one.
     pub fn auth_private_key(mut self, auth_private_key: AuthPrivateKey) -> Self {
         self.auth_private_key = Some(auth_private_key);
+        self
+    }
+
+    /// Set the keys peers authenticate with before the network takes any connection, as
+    /// [`KnownPeers::set_auth_keys`] would. Set only after `start`, they leave a moment in which
+    /// a peer with a key there can still get in, and be served, with its `PeerId` key alone.
+    /// `start` fails if `set_auth_keys` would refuse them. Optional.
+    pub fn auth_keys(
+        mut self,
+        auth_keys: impl IntoIterator<Item = (PeerId, AuthPublicKey)>,
+    ) -> Self {
+        self.auth_keys = Some(auth_keys.into_iter().collect());
         self
     }
 
@@ -163,6 +181,9 @@ impl Builder {
             .private_key(private_key)
             .auth_private_key(self.auth_private_key)
             .build()?;
+        if let Some(auth_keys) = self.auth_keys {
+            endpoint_config.known_peers().set_auth_keys(auth_keys)?;
+        }
 
         let addrs: Vec<_> = self.bind_address.to_socket_addrs()?.collect();
         let socket = (|| {
@@ -342,6 +363,7 @@ impl Network {
             alternate_server_name: None,
             private_key: None,
             auth_private_key: None,
+            auth_keys: None,
             outbound_request_layer: None,
         }
     }

@@ -60,14 +60,16 @@ impl Endpoint {
         self.connect_with_client_config(self.config.client_config().clone(), address)
     }
 
+    /// `peer_id_cert_only` keeps the cert of our separate key back, for a peer that refused it.
     pub fn connect_with_expected_peer_id(
         &self,
         address: SocketAddr,
         peer_id: PeerId,
+        peer_id_cert_only: bool,
     ) -> Result<Connecting> {
         let config = self
             .config
-            .client_config_with_expected_server_identity(peer_id);
+            .client_config_with_expected_server_identity(peer_id, peer_id_cert_only);
         self.connect_with_client_config(config, address)
     }
 
@@ -75,15 +77,18 @@ impl Endpoint {
     /// peer has one on record, so a peer we have no record for may still show the cert of its
     /// own separate key, which no record here ties to a peer. Then dial again listing only the
     /// scheme of the PeerId key.
-    pub(crate) async fn connect_unpinned(&self, address: SocketAddr) -> Result<Connection> {
+    pub(crate) async fn connect_unpinned(
+        &self,
+        address: SocketAddr,
+        peer_id_cert_only: bool,
+    ) -> Result<Connection> {
         let origin = ConnectionOrigin::Outbound;
+        let config = self
+            .config
+            .client_config_for_unknown_peer(peer_id_cert_only);
         let connection = self
             .inner
-            .connect_with(
-                self.config.client_config().clone(),
-                address,
-                self.config.server_name(),
-            )?
+            .connect_with(config, address, self.config.server_name())?
             .await
             .map_err(|e| anyhow::anyhow!("failed establishing {origin} connection: {e}"))?;
 
@@ -94,8 +99,8 @@ impl Endpoint {
             return Connection::new(connection, origin, self.known_peers());
         }
         connection.close(0u32.into(), b"no record for this key");
-        self.connect_with_client_config(self.config.client_config_for_peer_id_key(), address)?
-            .await
+        let config = self.config.client_config_for_peer_id_key(peer_id_cert_only);
+        self.connect_with_client_config(config, address)?.await
     }
 
     fn connect_with_client_config(

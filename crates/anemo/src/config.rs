@@ -447,7 +447,7 @@ impl QuicConfig {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum KeyExchange {
-    /// X25519MLKEM768 ahead of the classical groups. Peers without it fall back to X25519.
+    /// X25519MLKEM768 ahead of the classical groups. Peers without it fall back to a classical one.
     #[default]
     Hybrid,
     /// What anemo offered before: X25519, secp256r1, secp384r1. This is to roll back.
@@ -1219,29 +1219,30 @@ mod tests {
         assert_eq!(negotiated_group(Hybrid, Hybrid), NamedGroup::X25519MLKEM768);
     }
 
+    /// Which classical group depends on the rustls version: up to 0.23.48 it's X25519, from 0.23.49
+    /// servers rank secp384r1 ahead of it.
     #[test]
-    fn classical_peer_negotiates_x25519_in_either_direction() {
+    fn classical_peer_negotiates_a_classical_group_in_either_direction() {
+        let classical = crypto_provider(Classical);
         for (client, server) in [
             (Hybrid, Classical),
             (Classical, Hybrid),
             (Classical, Classical),
         ] {
-            assert_eq!(negotiated_group(client, server), NamedGroup::X25519);
+            let group = negotiated_group(client, server);
+            assert!(classical.kx_groups.iter().any(|g| g.name() == group));
         }
     }
 
     /// rustls keeps the last group per server name in its resumption store, and every peer of a
     /// network shares one server name. With resumption off there is no store, so a classical
-    /// peer leaves no X25519 hint that would cost the next hybrid peer a retry.
+    /// peer leaves no hint of its group that would cost the next hybrid peer a retry.
     #[test]
     fn classical_peer_leaves_no_group_hint() {
         let client = client_tls(crypto_provider(Hybrid));
 
         let classical = server_tls(crypto_provider(Classical));
-        assert_eq!(
-            handshake(&client, &classical),
-            (NamedGroup::X25519, HandshakeKind::Full)
-        );
+        handshake(&client, &classical);
 
         let hybrid = server_tls(crypto_provider(Hybrid));
         assert_eq!(

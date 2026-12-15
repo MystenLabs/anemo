@@ -447,10 +447,11 @@ impl QuicConfig {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum KeyExchange {
-    /// X25519MLKEM768 ahead of the classical groups. Peers without it fall back to a classical one.
+    /// X25519MLKEM768, and X25519 for peers without it.
     #[default]
     Hybrid,
-    /// What anemo offered before: X25519, secp256r1, secp384r1. This is to roll back.
+    /// What anemo offered before: X25519, secp256r1, secp384r1. This is to roll back. From rustls
+    /// 0.23.49, two such nodes settle on secp384r1 and take a retry for it.
     Classical,
 }
 
@@ -471,15 +472,19 @@ pub enum Authentication {
     PeerIdKey,
 }
 
-/// The aws-lc-rs default groups change with rustls' `prefer-post-quantum` feature, so set ours.
+/// rustls' default groups change between versions: from 0.23.48, secp384r1 comes before X25519. So
+/// set ours.
 fn crypto_provider(key_exchange: KeyExchange) -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 
-    let mut groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
-    match key_exchange {
-        KeyExchange::Hybrid => groups.insert(0, kx_group::X25519MLKEM768),
-        KeyExchange::Classical => {}
-    }
+    let groups = match key_exchange {
+        // Only X25519 next to it: from 0.23.49 a rustls server picks secp384r1 over the X25519 key
+        // share a classical peer sends, at the cost of a retry. Anemo up to 845a9b5 offers rustls'
+        // defaults, so built with 0.23.48 or later it sends a secp384r1 share and takes a retry
+        // here.
+        KeyExchange::Hybrid => vec![kx_group::X25519MLKEM768, kx_group::X25519],
+        KeyExchange::Classical => vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+    };
 
     let mut provider = default_provider();
     provider.kx_groups = groups;
@@ -1229,8 +1234,10 @@ mod tests {
         ];
 
         assert_eq!(groups(Classical), before);
-        assert_eq!(groups(Hybrid)[0], NamedGroup::X25519MLKEM768);
-        assert_eq!(groups(Hybrid)[1..], before);
+        assert_eq!(
+            groups(Hybrid),
+            [NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+        );
     }
 
     #[test]
@@ -1246,19 +1253,47 @@ mod tests {
         assert_eq!(negotiated_group(Hybrid, Hybrid), NamedGroup::X25519MLKEM768);
     }
 
-    /// Which classical group depends on the rustls version: up to 0.23.48 it's X25519, from 0.23.49
-    /// servers rank secp384r1 ahead of it.
     #[test]
-    fn classical_peer_negotiates_a_classical_group_in_either_direction() {
-        let classical = crypto_provider(Classical);
-        for (client, server) in [
-            (Hybrid, Classical),
-            (Classical, Hybrid),
-            (Classical, Classical),
-        ] {
-            let group = negotiated_group(client, server);
-            assert!(classical.kx_groups.iter().any(|g| g.name() == group));
+    fn classical_peer_negotiates_x25519_in_either_direction() {
+        for (client, server) in [(Hybrid, Classical), (Classical, Hybrid)] {
+            let client = client_tls(crypto_provider(client));
+            let server = server_tls(crypto_provider(server));
+            assert_eq!(
+                handshake(&client, &server),
+                (NamedGroup::X25519, HandshakeKind::Full)
+            );
         }
+    }
+
+    /// The group and the retry depend on the rustls version, see [`KeyExchange::Classical`].
+    #[test]
+    fn classical_peers_negotiate_a_classical_group() {
+        let group = negotiated_group(Classical, Classical);
+        let classical = crypto_provider(Classical);
+        assert!(classical.kx_groups.iter().any(|g| g.name() == group));
+    }
+
+    /// Anemo up to 845a9b5 offers the default groups of rustls' ring provider, and sends a key
+    /// share of the first. From 0.23.48 that is secp384r1, so its dials take a retry. Offering
+    /// secp384r1 would avoid that, but from 0.23.49 clients that send X25519 would take one
+    /// instead.
+    #[test]
+    fn old_anemo_with_a_newer_rustls_takes_a_retry_when_it_dials() {
+        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+
+        let mut old = (*crypto_provider(Classical)).clone();
+        old.kx_groups = vec![SECP384R1, X25519, SECP256R1];
+        let old = Arc::new(old);
+        let new = crypto_provider(Hybrid);
+
+        assert_eq!(
+            handshake(&client_tls(old.clone()), &server_tls(new.clone())),
+            (NamedGroup::X25519, HandshakeKind::FullWithHelloRetryRequest)
+        );
+        assert_eq!(
+            handshake(&client_tls(new), &server_tls(old)),
+            (NamedGroup::X25519, HandshakeKind::Full)
+        );
     }
 
     /// rustls keeps the last group per server name in its resumption store, and every peer of a

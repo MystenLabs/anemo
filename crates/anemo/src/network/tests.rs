@@ -1565,7 +1565,7 @@ async fn hybrid_and_classical_key_exchange_interoperate() -> Result<()> {
     Ok(())
 }
 
-/// An unpinned dial reuses the last peer's group, so the second dial takes a HelloRetryRequest.
+/// TLS sessions don't resume, so the classical peer's group doesn't carry over to the second dial.
 #[tokio::test]
 async fn hybrid_dialer_reaches_a_hybrid_peer_after_a_classical_one() -> Result<()> {
     let _guard = crate::init_tracing_for_testing();

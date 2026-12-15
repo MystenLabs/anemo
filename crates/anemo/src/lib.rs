@@ -11,7 +11,7 @@ pub mod types;
 
 pub use config::{Authentication, Config, KeyExchange, QuicConfig};
 pub use error::{Error, Result};
-pub use network::{Builder, KnownPeers, Network, NetworkRef, Peer, ProbeOutcome};
+pub use network::{Builder, KnownPeers, Network, NetworkRef, Peer, ProbeOutcome, SkippedAuthKey};
 pub use routing::{Router, ServicesOpen, ServicesSealed};
 #[doc(inline)]
 pub use types::{

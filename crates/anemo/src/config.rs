@@ -1114,7 +1114,8 @@ mod tests {
                 let key = node.auth_private_key.as_ref()?.public_key();
                 Some((node.peer_id(), key))
             });
-            self.known_peers.set_auth_keys(keys).unwrap();
+            let skipped = self.known_peers.set_auth_keys(keys);
+            assert!(skipped.is_empty(), "{skipped:?}");
         }
 
         fn verifier(&self) -> CertVerifier {

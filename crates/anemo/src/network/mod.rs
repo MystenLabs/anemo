@@ -19,10 +19,10 @@ use tower::{
 use tracing::{trace, warn};
 
 mod connection_manager;
-pub use connection_manager::KnownPeers;
 use connection_manager::{
     ActivePeers, ActivePeersRef, ConnectionManager, ConnectionManagerRequest,
 };
+pub use connection_manager::{KnownPeers, SkippedAuthKey};
 
 mod peer;
 pub use peer::Peer;
@@ -119,7 +119,8 @@ impl Builder {
     /// Set the keys peers authenticate with before the network takes any connection, as
     /// [`KnownPeers::set_auth_keys`] would. Set only after `start`, they leave a moment in which
     /// a peer with a key there can still get in, and be served, with its `PeerId` key alone.
-    /// `start` fails if `set_auth_keys` would refuse them. Optional.
+    /// `start` only logs the keys it skips. Calling `set_auth_keys` again with the same keys
+    /// returns them. Optional.
     pub fn auth_keys(
         mut self,
         auth_keys: impl IntoIterator<Item = (PeerId, AuthPublicKey)>,
@@ -182,7 +183,7 @@ impl Builder {
             .auth_private_key(self.auth_private_key)
             .build()?;
         if let Some(auth_keys) = self.auth_keys {
-            endpoint_config.known_peers().set_auth_keys(auth_keys)?;
+            let _ = endpoint_config.known_peers().set_auth_keys(auth_keys);
         }
 
         let addrs: Vec<_> = self.bind_address.to_socket_addrs()?.collect();

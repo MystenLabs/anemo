@@ -1240,7 +1240,7 @@ async fn dial_by_address_follows_records_added_and_removed() -> Result<()> {
     let own_2 = (network_2.peer_id(), key_2);
     let set = |network: &Network, keys: &[&(PeerId, AuthPublicKey)]| {
         let keys = keys.iter().map(|&key| key.clone());
-        network.known_peers().set_auth_keys(keys);
+        assert!(network.known_peers().set_auth_keys(keys).is_empty());
     };
 
     // Each node keeps its own key on record. Then they add each other's, then remove them.
@@ -1305,7 +1305,7 @@ async fn node_whose_records_trail_a_peer_connects_to_it() -> Result<()> {
     let _guard = crate::init_tracing_for_testing();
 
     let (node, key) = build_network_with_auth_key(Config::default())?;
-    node.known_peers().set_auth_keys([]);
+    assert!(node.known_peers().set_auth_keys([]).is_empty());
     let peer = build_network()?;
     record_auth_key(&peer, node.peer_id(), &key);
 
@@ -1335,21 +1335,26 @@ async fn builder_auth_keys_hold_from_the_start() -> Result<()> {
     let _guard = crate::init_tracing_for_testing();
 
     let peer = build_network()?;
+    let auth_keys = [
+        (peer.peer_id(), unheld_key(1)),
+        (PeerId([1; 32]), unheld_key(2)),
+        (PeerId([2; 32]), unheld_key(2)),
+    ];
     let network = Network::bind("localhost:0")
         .random_private_key()
         .server_name("test")
-        .auth_keys([
-            (peer.peer_id(), unheld_key(1)),
-            (PeerId([1; 32]), unheld_key(2)),
-            (PeerId([2; 32]), unheld_key(2)),
-        ])
+        .auth_keys(auth_keys.clone())
         .start(echo_service())?;
 
     peer.connect_with_peer_id(network.local_addr(), network.peer_id())
         .await
         .unwrap_err();
     assert!(network.peers().is_empty());
-    assert_eq!(network.known_peers().auth_key(&PeerId([1; 32])), None);
+
+    // `start` only logs the skipped keys, setting the same ones again returns them.
+    let skipped = network.known_peers().set_auth_keys(auth_keys);
+    assert_eq!(skipped.len(), 2);
+    assert!(!skipped.contains_key(&peer.peer_id()));
 
     Ok(())
 }

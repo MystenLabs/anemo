@@ -1109,7 +1109,7 @@ mod tests {
                 let key = node.auth_private_key.as_ref()?.public_key();
                 Some((node.peer_id(), key))
             });
-            self.known_peers.set_auth_keys(keys).unwrap();
+            self.known_peers.set_auth_keys(keys);
         }
 
         fn verifier(&self) -> CertVerifier {

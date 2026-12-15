@@ -1240,7 +1240,7 @@ async fn dial_by_address_follows_records_added_and_removed() -> Result<()> {
     let own_2 = (network_2.peer_id(), key_2);
     let set = |network: &Network, keys: &[&(PeerId, AuthPublicKey)]| {
         let keys = keys.iter().map(|&key| key.clone());
-        network.known_peers().set_auth_keys(keys).unwrap();
+        network.known_peers().set_auth_keys(keys);
     };
 
     // Each node keeps its own key on record. Then they add each other's, then remove them.
@@ -1305,7 +1305,7 @@ async fn node_whose_records_trail_a_peer_connects_to_it() -> Result<()> {
     let _guard = crate::init_tracing_for_testing();
 
     let (node, key) = build_network_with_auth_key(Config::default())?;
-    node.known_peers().set_auth_keys([])?;
+    node.known_peers().set_auth_keys([]);
     let peer = build_network()?;
     record_auth_key(&peer, node.peer_id(), &key);
 
@@ -1328,35 +1328,28 @@ async fn keyed_nodes_without_each_others_records_connect() -> Result<()> {
     connect_both_ways(&network_1, &network_2).await
 }
 
-/// Keys given to the builder hold from the first connection, and keys `set_auth_keys` would
-/// refuse fail `start`.
+/// Keys given to the builder hold from the first connection. One that can't be used is skipped
+/// and doesn't stop `start`.
 #[tokio::test]
 async fn builder_auth_keys_hold_from_the_start() -> Result<()> {
     let _guard = crate::init_tracing_for_testing();
 
     let peer = build_network()?;
-    let builder = || {
-        Network::bind("localhost:0")
-            .random_private_key()
-            .server_name("test")
-    };
-    let network = builder()
-        .auth_keys([(peer.peer_id(), unheld_key(1))])
+    let network = Network::bind("localhost:0")
+        .random_private_key()
+        .server_name("test")
+        .auth_keys([
+            (peer.peer_id(), unheld_key(1)),
+            (PeerId([1; 32]), unheld_key(2)),
+            (PeerId([2; 32]), unheld_key(2)),
+        ])
         .start(echo_service())?;
 
     peer.connect_with_peer_id(network.local_addr(), network.peer_id())
         .await
         .unwrap_err();
     assert!(network.peers().is_empty());
-
-    let one_key_twice = [
-        (PeerId([1; 32]), unheld_key(1)),
-        (PeerId([2; 32]), unheld_key(1)),
-    ];
-    assert!(builder()
-        .auth_keys(one_key_twice)
-        .start(echo_service())
-        .is_err());
+    assert_eq!(network.known_peers().auth_key(&PeerId([1; 32])), None);
 
     Ok(())
 }

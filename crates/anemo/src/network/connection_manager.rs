@@ -12,7 +12,10 @@ use bytes::Bytes;
 use std::{
     collections::{hash_map::Entry, HashMap},
     convert::Infallible,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
     time::Instant,
 };
 use tokio::{
@@ -886,6 +889,8 @@ pub struct KnownPeers {
     // Apart from `peers`, so a `PeerInfo` rebuilt on an address change can't drop the key its
     // peer has to authenticate with.
     auth_keys: Arc<RwLock<HashMap<PeerId, AuthPublicKey>>>,
+    // Whether `auth_keys` ever held a key. Never goes back to false.
+    had_auth_keys: Arc<AtomicBool>,
     // `Authentication::PeerIdKey` rolls back to before separate keys, so they are kept but not
     // used.
     ignore_auth_keys: bool,
@@ -976,6 +981,10 @@ impl KnownPeers {
         if let (Some((own, _)), Some(problem)) = (&self.node, self.own_key_problem(&new)) {
             warn!(peer_id = %own, "{problem}");
         }
+        // Before the keys, so we never list a scheme we don't take yet.
+        if !new.is_empty() {
+            self.had_auth_keys.store(true, Ordering::Release);
+        }
         *self.auth_keys.write().unwrap() = new;
         self.auth_keys_changed.notify_one();
         skipped
@@ -1021,6 +1030,10 @@ impl KnownPeers {
     pub(crate) fn has_auth_key_besides(&self, own_peer_id: &PeerId) -> bool {
         self.recorded_keys()
             .is_some_and(|keys| keys.keys().any(|peer_id| peer_id != own_peer_id))
+    }
+
+    pub(crate) fn had_auth_keys(&self) -> bool {
+        self.had_auth_keys.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

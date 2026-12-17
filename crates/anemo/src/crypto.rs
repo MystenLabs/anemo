@@ -38,7 +38,8 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
     ],
 };
 
-/// What anemo took before ML-DSA-44, and all that a `PeerIdKey` node takes.
+/// What anemo took before ML-DSA-44, and all that a `PeerIdKey` node or one that never had a key
+/// on record takes.
 static ED25519_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[webpki::aws_lc_rs::ED25519],
     mapping: &[(
@@ -98,12 +99,17 @@ pub(crate) struct CertVerifier {
 }
 
 impl CertVerifier {
-    /// What we take from a peer. rustls does not hold a peer to the schemes we list, so a
-    /// `PeerIdKey` node also has to check the cert against these.
+    /// What we take from a peer. rustls does not hold a peer to the schemes we list, so the cert
+    /// is checked against these too.
+    ///
+    /// ML-DSA-44 stays in after the last key goes away. A handshake that listed it may still be
+    /// running, and a peer only falls back to the cert of its PeerId key once that is done.
     fn algorithms(&self) -> &'static WebPkiSupportedAlgorithms {
         match self.authentication {
-            Authentication::SeparateKey => &SUPPORTED_ALGORITHMS,
-            Authentication::PeerIdKey => &ED25519_ALGORITHMS,
+            Authentication::SeparateKey if self.known_peers.had_auth_keys() => {
+                &SUPPORTED_ALGORITHMS
+            }
+            Authentication::SeparateKey | Authentication::PeerIdKey => &ED25519_ALGORITHMS,
         }
     }
 

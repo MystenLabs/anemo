@@ -1561,7 +1561,9 @@ mod tests {
             .unwrap();
 
         assert!(crate::crypto::cert_key(cert.der()).is_err());
-        assert_eq!(accepts(Authentication::SeparateKey, cert.der()), [false; 2]);
+        let node = Node::new();
+        node.record(&[&Node::with_auth_key()]);
+        assert_eq!(accepts(&node, cert.der()), [false; 2]);
     }
 
     fn auth_cert(node: &Node) -> CertificateDer<'static> {
@@ -1569,10 +1571,11 @@ mod tests {
         EndpointConfigBuilder::generate_auth_cert(auth_private_key, SERVER_NAME).0
     }
 
-    fn accepts(authentication: Authentication, cert: &CertificateDer<'_>) -> [bool; 2] {
+    /// Whether `node` takes `cert` from a server and from a client.
+    fn accepts(node: &Node, cert: &CertificateDer<'_>) -> [bool; 2] {
         use rustls::server::danger::ClientCertVerifier;
 
-        let verifier = Node::with_authentication(authentication).verifier();
+        let verifier = node.verifier();
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let now = rustls::pki_types::UnixTime::now();
         [
@@ -1586,21 +1589,49 @@ mod tests {
     /// `PeerIdKey` is the rollback, so a cert for a separate key must not get through.
     #[test]
     fn peer_id_key_node_refuses_a_separate_key_cert() {
-        let auth_cert = auth_cert(&Node::with_auth_key());
+        let peer = Node::with_auth_key();
+        let auth_cert = auth_cert(&peer);
 
-        assert_eq!(accepts(Authentication::SeparateKey, &auth_cert), [true; 2]);
-        assert_eq!(accepts(Authentication::PeerIdKey, &auth_cert), [false; 2]);
+        for (authentication, accepted) in [
+            (Authentication::SeparateKey, true),
+            (Authentication::PeerIdKey, false),
+        ] {
+            let node = Node::with_authentication(authentication);
+            node.record(&[&peer]);
+            assert_eq!(accepts(&node, &auth_cert), [accepted; 2]);
+        }
+    }
+
+    /// A peer may show the cert of a separate key without us listing its scheme, and rustls lets
+    /// it through to the verifier.
+    #[test]
+    fn separate_key_cert_is_refused_unless_we_list_its_scheme() {
+        let (node, peer) = (Node::with_auth_key(), Node::with_auth_key());
+        let peer_cert = auth_cert(&peer);
+
+        assert_eq!(accepts(&node, &peer_cert), [false; 2]);
+        node.record(&[&node]);
+        assert_eq!(accepts(&node, &peer_cert), [false; 2]);
+
+        // On a dial the record of the peer dialed counts, even if that is us.
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+        ExpectedCertVerifier(node.verifier(), node.peer_id())
+            .verify_server_cert(&auth_cert(&node), &[], &name, &[], now)
+            .unwrap();
+
+        node.record(&[&node, &peer]);
+        assert_eq!(accepts(&node, &peer_cert), [true; 2]);
     }
 
     /// The cert is its own trust anchor, and its own signature is still checked.
     #[test]
     fn separate_key_cert_with_a_broken_self_signature_is_refused() {
-        let mut auth_cert = auth_cert(&Node::with_auth_key()).to_vec();
+        let (node, peer) = (Node::new(), Node::with_auth_key());
+        node.record(&[&peer]);
+        let mut auth_cert = auth_cert(&peer).to_vec();
         *auth_cert.last_mut().unwrap() ^= 1;
 
-        assert_eq!(
-            accepts(Authentication::SeparateKey, &auth_cert.into()),
-            [false; 2]
-        );
+        assert_eq!(accepts(&node, &auth_cert.into()), [false; 2]);
     }
 }

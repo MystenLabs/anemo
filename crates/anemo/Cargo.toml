@@ -15,6 +15,7 @@ ed25519 = { version = "2", features = ["pkcs8", "alloc", "zeroize"] }
 futures = "0.3.21"
 http = "1"
 matchit = "0.5.0"
+mysten-mldsa-native-rs = { version = "0.2.2", features = ["mldsa44"] }
 pin-project-lite = "0.2.9"
 pkcs8 = { version = "0.10.0", features = ["std"] }
 quinn = { version = "0.11.6", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "futures-io"] }

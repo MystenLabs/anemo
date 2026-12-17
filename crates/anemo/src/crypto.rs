@@ -38,7 +38,8 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
     ],
 };
 
-/// What anemo took before ML-DSA-44, and all that a `PeerIdKey` node or one without records takes.
+/// What anemo took before ML-DSA-44, and all that a `PeerIdKey` node or one that never had a key
+/// on record takes.
 static ED25519_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[webpki::aws_lc_rs::ED25519],
     mapping: &[(
@@ -70,24 +71,36 @@ pub(crate) struct CertVerifier {
 }
 
 impl CertVerifier {
-    /// What we list in the handshake and take from a peer. rustls does not hold a peer to the
-    /// schemes we list, so the cert is checked against these too.
+    /// What we take from a peer. rustls does not hold a peer to the schemes we list, so the cert
+    /// is checked against these too.
     ///
-    /// A peer only shows the cert of its separate key if we list its scheme, and we only take
-    /// that cert for a peer with the key on record. So ML-DSA-44 is in only if some peer other
-    /// than us has a key on record, or on a dial, the peer dialed. Then a node without records,
-    /// like a CLI or a full node that knows a peer only by address, still gets the cert of the
-    /// peer's PeerId key, which it takes.
-    fn algorithms(&self, expected: Option<&PeerId>) -> &'static WebPkiSupportedAlgorithms {
+    /// ML-DSA-44 stays in after the last key goes away. A handshake that listed it may still be
+    /// running, and a peer only falls back to the cert of its PeerId key once that is done.
+    fn algorithms(&self) -> &'static WebPkiSupportedAlgorithms {
+        match self.authentication {
+            Authentication::SeparateKey if self.known_peers.had_auth_keys() => {
+                &SUPPORTED_ALGORITHMS
+            }
+            Authentication::SeparateKey | Authentication::PeerIdKey => &ED25519_ALGORITHMS,
+        }
+    }
+
+    /// What we list in the handshake. A peer only shows the cert of its separate key if we list
+    /// its scheme, and we only take that cert for a peer with the key on record. So we list it
+    /// only if some peer other than us has a key on record, or on a dial, the peer dialed. Then
+    /// a node without records, like a CLI or a full node that knows a peer only by address,
+    /// still gets the cert of the peer's PeerId key, which it takes.
+    fn schemes(&self, expected: Option<&PeerId>) -> Vec<rustls::SignatureScheme> {
         let records = match expected {
             Some(peer_id) => self.known_peers.recorded_key(peer_id).is_some(),
             None => self.known_peers.has_auth_key_besides(&self.peer_id),
         };
-        if records && self.authentication == Authentication::SeparateKey {
-            &SUPPORTED_ALGORITHMS
+        let algorithms = if records {
+            self.algorithms()
         } else {
             &ED25519_ALGORITHMS
-        }
+        };
+        algorithms.supported_schemes()
     }
 
     /// A cert has to be of a key we can tell a peer by before the handshake goes on, so a bad
@@ -173,7 +186,7 @@ impl ClientCertVerifier for CertVerifier {
 
         let verified_cert = cert
             .verify_for_usage(
-                self.algorithms(None).all,
+                self.algorithms().all,
                 &trustroots,
                 chain,
                 now,
@@ -210,7 +223,7 @@ impl ClientCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, self.algorithms(None))
+        rustls::crypto::verify_tls12_signature(message, cert, dss, self.algorithms())
     }
 
     fn verify_tls13_signature(
@@ -219,25 +232,25 @@ impl ClientCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, self.algorithms(None))
+        rustls::crypto::verify_tls13_signature(message, cert, dss, self.algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms(None).supported_schemes()
+        self.schemes(None)
     }
 }
 
-impl CertVerifier {
+impl ServerCertVerifier for CertVerifier {
     // Verifies this is a valid ed25519 or ML-DSA-44 self-signed certificate
     // 1. we prepare arguments for webpki's certificate verification (following the rustls implementation)
     //    placing the public key at the root of the certificate chain (as it should be for a self-signed certificate)
     // 2. we call webpki's certificate verification
-    fn check_server_cert(
+    fn verify_server_cert(
         &self,
-        expected: Option<&PeerId>,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         server_name: &ServerName,
+        _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         // Then we check this is actually a valid self-signed certificate with matching name
@@ -257,7 +270,7 @@ impl CertVerifier {
         // Step 2: call verification from webpki
         let verified_cert = cert
             .verify_for_usage(
-                self.algorithms(expected).all,
+                self.algorithms().all,
                 &trustroots,
                 chain,
                 now,
@@ -273,19 +286,6 @@ impl CertVerifier {
             .verify_is_valid_for_subject_name(server_name)
             .map_err(pki_error)
             .map(|_| ServerCertVerified::assertion())
-    }
-}
-
-impl ServerCertVerifier for CertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName,
-        _ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        self.check_server_cert(None, end_entity, intermediates, server_name, now)
     }
 
     // fn verify_server_cert(
@@ -320,7 +320,7 @@ impl ServerCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, self.algorithms(None))
+        rustls::crypto::verify_tls12_signature(message, cert, dss, self.algorithms())
     }
 
     fn verify_tls13_signature(
@@ -329,11 +329,11 @@ impl ServerCertVerifier for CertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, self.algorithms(None))
+        rustls::crypto::verify_tls13_signature(message, cert, dss, self.algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms(None).supported_schemes()
+        self.schemes(None)
     }
 }
 
@@ -351,7 +351,7 @@ impl ServerCertVerifier for ExpectedCertVerifier {
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         server_name: &ServerName,
-        _ocsp_response: &[u8],
+        ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         // Step 1: Check this stands for the peer we expect. A cert of a separate key names no
@@ -372,7 +372,7 @@ impl ServerCertVerifier for ExpectedCertVerifier {
 
         // Delegate steps 2 and 3 to CertVerifier's impl
         self.0
-            .check_server_cert(Some(&self.1), end_entity, intermediates, server_name, now)
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
@@ -381,8 +381,7 @@ impl ServerCertVerifier for ExpectedCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let algorithms = self.0.algorithms(Some(&self.1));
-        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, self.0.algorithms())
     }
 
     fn verify_tls13_signature(
@@ -391,12 +390,11 @@ impl ServerCertVerifier for ExpectedCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let algorithms = self.0.algorithms(Some(&self.1));
-        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, self.0.algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.algorithms(Some(&self.1)).supported_schemes()
+        self.0.schemes(Some(&self.1))
     }
 }
 

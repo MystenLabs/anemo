@@ -1605,23 +1605,19 @@ mod tests {
     /// A peer may show the cert of a separate key without us listing its scheme, and rustls lets
     /// it through to the verifier.
     #[test]
-    fn separate_key_cert_is_refused_unless_we_list_its_scheme() {
-        let (node, peer) = (Node::with_auth_key(), Node::with_auth_key());
-        let peer_cert = auth_cert(&peer);
+    fn separate_key_cert_is_refused_until_a_key_is_on_record() {
+        let (node, peer) = (Node::new(), Node::with_auth_key());
+        let auth_cert = auth_cert(&peer);
 
-        assert_eq!(accepts(&node, &peer_cert), [false; 2]);
-        node.record(&[&node]);
-        assert_eq!(accepts(&node, &peer_cert), [false; 2]);
+        assert_eq!(accepts(&node, &auth_cert), [false; 2]);
+        node.record(&[]);
+        assert_eq!(accepts(&node, &auth_cert), [false; 2]);
+        node.record(&[&peer]);
+        assert_eq!(accepts(&node, &auth_cert), [true; 2]);
 
-        // On a dial the record of the peer dialed counts, even if that is us.
-        let name = ServerName::try_from(SERVER_NAME).unwrap();
-        let now = rustls::pki_types::UnixTime::now();
-        ExpectedCertVerifier(node.verifier(), node.peer_id())
-            .verify_server_cert(&auth_cert(&node), &[], &name, &[], now)
-            .unwrap();
-
-        node.record(&[&node, &peer]);
-        assert_eq!(accepts(&node, &peer_cert), [true; 2]);
+        // A handshake that listed ML-DSA-44 may still be running when the last key goes away.
+        node.record(&[]);
+        assert_eq!(accepts(&node, &auth_cert), [true; 2]);
     }
 
     /// The cert is its own trust anchor, and its own signature is still checked.

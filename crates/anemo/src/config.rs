@@ -2,9 +2,10 @@ use crate::{
     crypto::{CertVerifier, ExpectedCertVerifier, PeerIdKeyCertVerifier, PROBE_SERVER_NAME},
     AuthPrivateKey, KnownPeers, PeerId, Result,
 };
-use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair};
+use mysten_mldsa_native_rs::{mldsa44, RND_LENGTH};
 use pkcs8::EncodePrivateKey;
 use quinn::VarInt;
+use rand::{rngs::OsRng, RngCore};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::ResolvesClientCert;
@@ -560,29 +561,66 @@ impl ResolvesServerCert for ServerCertResolver {
     }
 }
 
-/// rcgen 0.14 can't load an ML-DSA key (`from_der_and_sign_algo` panics on it), so it signs the
-/// cert through ours.
-struct PqKeyPair(PqdsaKeyPair, &'static rcgen::SignatureAlgorithm);
+/// Lets rcgen and rustls sign with mldsa-native: rcgen the cert, rustls the handshake.
+#[derive(Clone, Debug)]
+struct PqKeyPair(Arc<(mldsa44::SigningKey, mldsa44::VerifyingKey)>);
+
+impl PqKeyPair {
+    fn ml_dsa_44(seed: &[u8; 32]) -> Self {
+        Self(Arc::new(crate::crypto::ml_dsa_44_keypair(seed)))
+    }
+
+    /// Hedged with fresh randomness, the default of FIPS 204.
+    fn sign_hedged(&self, message: &[u8]) -> Vec<u8> {
+        let mut rnd = [0; RND_LENGTH];
+        OsRng.fill_bytes(&mut rnd);
+        let signature = self.0 .0.sign(message, b"", &rnd);
+        signature
+            .expect("only fails on a context over 255 bytes")
+            .as_ref()
+            .to_vec()
+    }
+}
 
 impl rcgen::PublicKeyData for PqKeyPair {
     fn der_bytes(&self) -> &[u8] {
-        self.0.public_key().as_ref()
+        self.0 .1.as_ref()
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        self.1
+        &rcgen::PKCS_ML_DSA_44
     }
 }
 
 impl rcgen::SigningKey for PqKeyPair {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        let mut signature = vec![0; self.0.algorithm().signature_len()];
-        let len = self
-            .0
-            .sign(message, &mut signature)
-            .map_err(|_| rcgen::Error::RingUnspecified)?;
-        signature.truncate(len);
-        Ok(signature)
+        Ok(self.sign_hedged(message))
+    }
+}
+
+impl rustls::sign::SigningKey for PqKeyPair {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+        if offered.contains(&SignatureScheme::ML_DSA_44) {
+            Some(Box::new(self.clone()))
+        } else {
+            None
+        }
+    }
+
+    // Only matters for TLS 1.2, which has no value for ML-DSA. rustls gives its own ML-DSA keys
+    // this one too.
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::Unknown(0)
+    }
+}
+
+impl rustls::sign::Signer for PqKeyPair {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        Ok(self.sign_hedged(message))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ML_DSA_44
     }
 }
 
@@ -786,23 +824,15 @@ impl EndpointConfigBuilder {
 
     /// Cert for our separate key. It names no PeerId: a peer takes it for whichever peer has
     /// this key on record.
-    fn generate_auth_cert(
-        auth_private_key: &AuthPrivateKey,
-        server_name: &str,
-    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    fn generate_auth_cert(auth_private_key: &AuthPrivateKey, server_name: &str) -> CertifiedKey {
         match auth_private_key {
             AuthPrivateKey::MlDsa44(seed) => {
-                let keypair = PqKeyPair(
-                    crate::crypto::ml_dsa_44_keypair(seed),
-                    &rcgen::PKCS_ML_DSA_44,
-                );
-                let pkcs8 = keypair.0.to_pkcs8v1().unwrap();
-                let key_der = PrivateKeyDer::Pkcs8(pkcs8.as_ref().to_vec().into());
+                let key = PqKeyPair::ml_dsa_44(seed);
                 let certificate = CertificateParams::new(vec![server_name.to_owned()])
                     .unwrap()
-                    .self_signed(&keypair)
+                    .self_signed(&key)
                     .unwrap();
-                (certificate.der().to_owned(), key_der)
+                CertifiedKey::new(vec![certificate.der().to_owned()], Arc::new(key))
             }
         }
     }
@@ -813,24 +843,18 @@ impl EndpointConfigBuilder {
         server_name: &str,
         crypto_provider: &rustls::crypto::CryptoProvider,
     ) -> Result<CertifiedKeys> {
-        let certified_key = |(cert, key_der)| -> Result<Arc<CertifiedKey>> {
-            let key = crypto_provider
-                .key_provider
-                .load_private_key(key_der)
-                .map_err(|_| anyhow::anyhow!("invalid private key"))?;
-            Ok(Arc::new(CertifiedKey::new(vec![cert], key)))
-        };
-
-        let peer_id_cert = Self::generate_cert(keypair, server_name);
-        let auth = auth
-            .map(|(auth_private_key, show)| {
-                let cert = Self::generate_auth_cert(auth_private_key, server_name);
-                Ok::<_, crate::Error>((show.clone(), certified_key(cert)?))
-            })
-            .transpose()?;
+        let (peer_id_cert, key_der) = Self::generate_cert(keypair, server_name);
+        let key = crypto_provider
+            .key_provider
+            .load_private_key(key_der)
+            .map_err(|_| anyhow::anyhow!("invalid private key"))?;
+        let auth = auth.map(|(auth_private_key, show)| {
+            let certified_key = Self::generate_auth_cert(auth_private_key, server_name);
+            (show.clone(), Arc::new(certified_key))
+        });
 
         Ok(CertifiedKeys {
-            peer_id: certified_key(peer_id_cert)?,
+            peer_id: Arc::new(CertifiedKey::new(vec![peer_id_cert], key)),
             auth,
         })
     }
@@ -1056,7 +1080,7 @@ impl EndpointConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::CertKey;
+    use crate::{crypto::CertKey, types::AuthPublicKey};
     use rustls::crypto::CryptoProvider;
     use rustls::pki_types::ServerName;
     use rustls::{HandshakeKind, NamedGroup};
@@ -1189,6 +1213,13 @@ mod tests {
         client: &Arc<rustls::ClientConfig>,
         server: &Arc<rustls::ServerConfig>,
     ) -> (rustls::ClientConnection, rustls::ServerConnection) {
+        try_connect(client, server).unwrap()
+    }
+
+    fn try_connect(
+        client: &Arc<rustls::ClientConfig>,
+        server: &Arc<rustls::ServerConfig>,
+    ) -> Result<(rustls::ClientConnection, rustls::ServerConnection), rustls::Error> {
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let mut client = rustls::ClientConnection::new(client.clone(), name).unwrap();
         let mut server = rustls::ServerConnection::new(server.clone()).unwrap();
@@ -1201,7 +1232,7 @@ mod tests {
             let mut pending = buf.as_slice();
             while !pending.is_empty() {
                 server.read_tls(&mut pending).unwrap();
-                server.process_new_packets().unwrap();
+                server.process_new_packets()?;
             }
 
             buf.clear();
@@ -1209,12 +1240,12 @@ mod tests {
             let mut pending = buf.as_slice();
             while !pending.is_empty() {
                 client.read_tls(&mut pending).unwrap();
-                client.process_new_packets().unwrap();
+                client.process_new_packets()?;
             }
         }
         assert!(!client.is_handshaking() && !server.is_handshaking());
 
-        (client, server)
+        Ok((client, server))
     }
 
     fn negotiated_group(client: KeyExchange, server: KeyExchange) -> NamedGroup {
@@ -1540,6 +1571,85 @@ mod tests {
         assert_eq!(client_seen, node.auth_cert_key());
     }
 
+    /// The peer does ML-DSA-44 with aws-lc-rs, like anemo at a42019f. It uses rustls' own signer
+    /// and verifiers, and trusts our cert as its root.
+    #[test]
+    fn ml_dsa_44_handshakes_with_aws_lc_rs() {
+        let node = Node::with_auth_key();
+        let provider = crypto_provider(Hybrid);
+
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_44).unwrap();
+        let cert = CertificateParams::new(vec![SERVER_NAME.to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let chain = vec![cert.der().to_owned()];
+        let peer_key = AuthPublicKey::MlDsa44(key.public_key_raw().to_vec().into());
+        let key = || PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let records = [(PeerId([1; 32]), peer_key.clone())];
+        assert!(node.known_peers.set_auth_keys(records).is_empty());
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(auth_cert(&node)).unwrap();
+        let roots = Arc::new(roots);
+
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            roots.clone(),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let peer_server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(chain.clone(), key())
+            .unwrap();
+        assert_eq!(
+            cert_keys(&node.client(provider.clone()), &Arc::new(peer_server)),
+            [CertKey::Auth(peer_key.clone()), node.auth_cert_key()]
+        );
+
+        let peer_client = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key())
+            .unwrap();
+        assert_eq!(
+            cert_keys(&Arc::new(peer_client), &node.server(provider)),
+            [node.auth_cert_key(), CertKey::Auth(peer_key)]
+        );
+    }
+
+    /// A cert is public, so whoever shows it also has to sign the handshake with its key.
+    #[test]
+    fn separate_key_cert_shown_without_its_key_is_refused() {
+        let provider = crypto_provider(Hybrid);
+        let (owner, node) = (Node::with_auth_key(), Node::new());
+        node.record(&[&owner]);
+        let stolen = Arc::new(rustls::sign::SingleCertAndKey::from(CertifiedKey::new(
+            vec![auth_cert(&owner)],
+            Arc::new(PqKeyPair::ml_dsa_44(&[9; 32])),
+        )));
+        let bad_signature =
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature);
+
+        let mut client = rustls::ClientConfig::clone(&owner.client(provider.clone()));
+        client.client_auth_cert_resolver = stolen.clone();
+        assert_eq!(
+            try_connect(&Arc::new(client), &node.server(provider.clone())).unwrap_err(),
+            bad_signature
+        );
+
+        let mut server = rustls::ServerConfig::clone(&owner.server(provider.clone()));
+        server.cert_resolver = stolen;
+        assert_eq!(
+            try_connect(&node.client(provider), &Arc::new(server)).unwrap_err(),
+            bad_signature
+        );
+    }
+
     #[test]
     fn cert_with_trailing_bytes_is_refused() {
         let node = Node::with_auth_key();
@@ -1566,7 +1676,8 @@ mod tests {
 
     fn auth_cert(node: &Node) -> CertificateDer<'static> {
         let auth_private_key = node.auth_private_key.as_ref().unwrap();
-        EndpointConfigBuilder::generate_auth_cert(auth_private_key, SERVER_NAME).0
+        let key = EndpointConfigBuilder::generate_auth_cert(auth_private_key, SERVER_NAME);
+        key.cert[0].clone()
     }
 
     fn accepts(authentication: Authentication, cert: &CertificateDer<'_>) -> [bool; 2] {

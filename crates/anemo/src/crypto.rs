@@ -6,13 +6,16 @@ use crate::{
 };
 
 use anyhow::anyhow;
-use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_44_SIGNING};
 use bytes::Bytes;
+use mysten_mldsa_native_rs::mldsa44;
 use quinn::crypto::{CryptoError, HmacKey};
 use rustls::client::danger::ServerCertVerified;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::alg_id;
+use rustls::pki_types::AlgorithmIdentifier;
 use rustls::pki_types::CertificateDer;
+use rustls::pki_types::InvalidSignature;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::SignatureVerificationAlgorithm;
 use rustls::pki_types::TrustAnchor;
@@ -22,7 +25,7 @@ use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
 
 static SUPPORTED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] =
-    &[webpki::aws_lc_rs::ED25519, webpki::aws_lc_rs::ML_DSA_44];
+    &[webpki::aws_lc_rs::ED25519, &MlDsa44Verifier];
 
 static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: SUPPORTED_SIG_ALGS,
@@ -31,10 +34,7 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
             rustls::SignatureScheme::ED25519,
             &[webpki::aws_lc_rs::ED25519],
         ),
-        (
-            rustls::SignatureScheme::ML_DSA_44,
-            &[webpki::aws_lc_rs::ML_DSA_44],
-        ),
+        (rustls::SignatureScheme::ML_DSA_44, &[&MlDsa44Verifier]),
     ],
 };
 
@@ -46,6 +46,34 @@ static ED25519_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
         &[webpki::aws_lc_rs::ED25519],
     )],
 };
+
+/// Lets webpki check certs and handshakes with mldsa-native's ML-DSA-44.
+#[derive(Debug)]
+struct MlDsa44Verifier;
+
+impl SignatureVerificationAlgorithm for MlDsa44Verifier {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        let public_key =
+            mldsa44::VerifyingKey::from_bytes(public_key).map_err(|_| InvalidSignature)?;
+        let signature = mldsa44::Signature::from_bytes(signature).map_err(|_| InvalidSignature)?;
+        public_key
+            .verify(message, b"", &signature)
+            .map_err(|_| InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::ML_DSA_44
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::ML_DSA_44
+    }
+}
 
 /// id-ml-dsa-44
 const ML_DSA_44_OID: &str = "2.16.840.1.101.3.4.3.17";
@@ -541,8 +569,8 @@ impl AuthPrivateKey {
     pub fn public_key(&self) -> AuthPublicKey {
         match self {
             Self::MlDsa44(seed) => {
-                let keypair = ml_dsa_44_keypair(seed);
-                AuthPublicKey::MlDsa44(Bytes::copy_from_slice(keypair.public_key().as_ref()))
+                let (_, public_key) = ml_dsa_44_keypair(seed);
+                AuthPublicKey::MlDsa44(Bytes::copy_from_slice(public_key.as_ref()))
             }
         }
     }
@@ -556,8 +584,8 @@ impl AuthPrivateKey {
 }
 
 // The 32 bytes are the FIPS 204 seed, so other tools get the same key from them.
-pub(crate) fn ml_dsa_44_keypair(seed: &[u8; 32]) -> PqdsaKeyPair {
-    PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, seed).unwrap()
+pub(crate) fn ml_dsa_44_keypair(seed: &[u8; 32]) -> (mldsa44::SigningKey, mldsa44::VerifyingKey) {
+    mldsa44::SigningKeySeed::from(*seed).expand()
 }
 
 impl AuthPublicKey {
@@ -577,8 +605,7 @@ impl AuthPublicKey {
         }
         let key = spki.subject_public_key.data.as_ref();
         match spki.algorithm.algorithm.to_id_string().as_str() {
-            // The raw 1312 bytes only. aws-lc-rs also takes a key inside a second
-            // SubjectPublicKeyInfo.
+            // The raw 1312 bytes only, as peers record them.
             ML_DSA_44_OID if key.len() == ML_DSA_44_PUBLIC_KEY_LEN => {
                 Some(Self::MlDsa44(Bytes::copy_from_slice(key)))
             }
@@ -664,6 +691,39 @@ mod tests {
         );
     }
 
+    /// All three inputs come from the peer.
+    #[test]
+    fn ml_dsa_44_verifier_takes_only_a_valid_signature() {
+        let (key, public_key) = ml_dsa_44_keypair(&[6; 32]);
+        let public_key = public_key.as_ref();
+        let signature = key.sign(b"message", b"", &[0; 32]).unwrap();
+        let signature = signature.as_ref();
+        let verify = |public_key: &[u8], message: &[u8], signature: &[u8]| {
+            MlDsa44Verifier
+                .verify_signature(public_key, message, signature)
+                .is_ok()
+        };
+        assert!(verify(public_key, b"message", signature));
+
+        let (_, other) = ml_dsa_44_keypair(&[5; 32]);
+        assert!(!verify(other.as_ref(), b"message", signature));
+        assert!(!verify(public_key, b"massage", signature));
+        for i in [0, signature.len() / 2, signature.len() - 1] {
+            let mut signature = signature.to_vec();
+            signature[i] ^= 1;
+            assert!(!verify(public_key, b"message", &signature), "byte {i}");
+        }
+        for len in [0, 1, signature.len() - 1] {
+            assert!(!verify(public_key, b"message", &signature[..len]));
+        }
+        let longer = |bytes: &[u8]| [bytes, &[0]].concat();
+        assert!(!verify(public_key, b"message", &longer(signature)));
+        for len in [0, 1, public_key.len() - 1] {
+            assert!(!verify(&public_key[..len], b"message", signature));
+        }
+        assert!(!verify(&longer(public_key), b"message", signature));
+    }
+
     /// A separate key is read as strictly as a PeerId key: nothing next to the algorithm and no
     /// unused bits in the key.
     #[test]
@@ -702,7 +762,7 @@ mod tests {
         unused_bits[21] = 1;
         assert_eq!(key(&unused_bits), None);
 
-        // The key inside a second SubjectPublicKeyInfo, which aws-lc-rs would also take.
+        // The key inside a second SubjectPublicKeyInfo.
         let wrapped = [
             &[0x30, 0x82, 0x05, 0x48, 0x30, 0x0b][..],
             &oid,

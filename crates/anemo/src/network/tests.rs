@@ -1431,6 +1431,140 @@ async fn peer_id_key_authentication_takes_and_shows_no_separate_key() -> Result<
     Ok(())
 }
 
+fn random_auth_private_key() -> AuthPrivateKey {
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+    AuthPrivateKey::MlDsa44(seed)
+}
+
+fn set_records(network: &Network, records: &[(PeerId, &AuthPublicKey)]) {
+    let records = records
+        .iter()
+        .map(|(peer_id, key)| (*peer_id, (*key).clone()));
+    let skipped = network.known_peers().set_auth_keys(records);
+    assert!(skipped.is_empty(), "{skipped:?}");
+}
+
+/// A node switches to a new key while its peer has both its old and new key on record. A
+/// connection set up with the old key lasts until the peer drops the old key, and new
+/// connections use the new key from the switch on.
+#[tokio::test]
+async fn node_rotates_its_key_while_peers_have_both_on_record() -> Result<()> {
+    use crate::types::{DisconnectReason, PeerEvent::*};
+
+    let _guard = crate::init_tracing_for_testing();
+
+    let quiet = Config {
+        connectivity_check_interval_ms: Some(60_000),
+        ..Default::default()
+    };
+    let (node, old_key) = build_network_with_auth_key(quiet.clone())?;
+    let (peer, peer_key) = build_network_with_auth_key(quiet)?;
+    let new_private_key = random_auth_private_key();
+    let new_key = new_private_key.public_key();
+    let (node_id, peer_id) = (node.peer_id(), peer.peer_id());
+
+    set_records(
+        &node,
+        &[
+            (node_id, &old_key),
+            (node_id, &new_key),
+            (peer_id, &peer_key),
+        ],
+    );
+    set_records(
+        &peer,
+        &[
+            (node_id, &old_key),
+            (node_id, &new_key),
+            (peer_id, &peer_key),
+        ],
+    );
+    connect_both_ways(&node, &peer).await?;
+    let mut peer_events = peer.subscribe()?.0;
+
+    node.connect_with_peer_id(peer.local_addr(), peer_id)
+        .await?;
+    assert_eq!(NewPeer(node_id), peer_events.recv().await?);
+    node.set_auth_private_key(Some(new_private_key));
+    assert_eq!(peer.peers(), vec![node_id]);
+
+    // Only the new key is on record now, so the connection set up with the old one goes.
+    set_records(&peer, &[(node_id, &new_key), (peer_id, &peer_key)]);
+    let lost = tokio::time::timeout(Duration::from_secs(2), peer_events.recv()).await;
+    assert_eq!(
+        lost.unwrap()?,
+        LostPeer(node_id, DisconnectReason::Requested)
+    );
+
+    connect_both_ways(&node, &peer).await?;
+    assert_eq!(
+        peer.probe_address(node.local_addr(), node_id).await,
+        ProbeOutcome::Reachable
+    );
+
+    // A peer that still has only the old key turns the node away.
+    set_records(&peer, &[(node_id, &old_key), (peer_id, &peer_key)]);
+    node.connect_with_peer_id(peer.local_addr(), peer_id)
+        .await
+        .unwrap_err();
+    peer.connect_with_peer_id(node.local_addr(), node_id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        peer.probe_address(node.local_addr(), node_id).await,
+        ProbeOutcome::WrongIdentity
+    );
+
+    Ok(())
+}
+
+/// A node started without a separate key can get one later, and can drop it again.
+#[tokio::test]
+async fn node_sets_and_removes_its_key_while_running() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let node = build_network()?;
+    let peer = build_network()?;
+    let private_key = random_auth_private_key();
+    let key = private_key.public_key();
+
+    node.set_auth_private_key(Some(private_key));
+    record_auth_key(&peer, node.peer_id(), &key);
+    connect_both_ways(&node, &peer).await?;
+
+    // Without its key, the node shows the cert of its PeerId key, which only a peer without its
+    // key on record takes.
+    node.set_auth_private_key(None);
+    node.connect_with_peer_id(peer.local_addr(), peer.peer_id())
+        .await
+        .unwrap_err();
+    assert!(peer.known_peers().set_auth_keys([]).is_empty());
+    connect_both_ways(&node, &peer).await
+}
+
+/// A `PeerIdKey` node shows no separate key, set at start or later.
+#[tokio::test]
+async fn peer_id_key_authentication_ignores_a_key_set_while_running() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let node = build_network_with_config(Config {
+        authentication: Some(crate::Authentication::PeerIdKey),
+        ..Default::default()
+    })?;
+    let peer = build_network()?;
+    let private_key = random_auth_private_key();
+    let key = private_key.public_key();
+
+    node.set_auth_private_key(Some(private_key));
+    record_auth_key(&peer, node.peer_id(), &key);
+    node.connect_with_peer_id(peer.local_addr(), peer.peer_id())
+        .await
+        .unwrap_err();
+
+    Ok(())
+}
+
 fn build_network_with_config(config: Config) -> Result<Network> {
     let network = Network::bind("localhost:0")
         .random_private_key()

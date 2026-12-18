@@ -22,7 +22,7 @@ mod connection_manager;
 use connection_manager::{
     ActivePeers, ActivePeersRef, ConnectionManager, ConnectionManagerRequest,
 };
-pub use connection_manager::{KnownPeers, SkippedAuthKey};
+pub use connection_manager::{KnownPeers, SkippedAuthKey, MAX_AUTH_KEYS_PER_PEER};
 
 mod peer;
 pub use peer::Peer;
@@ -388,6 +388,21 @@ impl Network {
 
     pub fn known_peers(&self) -> &KnownPeers {
         self.0.known_peers()
+    }
+
+    /// Replaces the separate key this node authenticates with, or removes it with `None`, the
+    /// way [`Builder::auth_private_key`] sets it at start. Handshakes that start after this use
+    /// the new key. Connections already open keep the cert they were set up with, since a peer
+    /// checks a cert only in the handshake.
+    ///
+    /// To rotate the key without peers turning the node away, peers keep both the old and the
+    /// new key on record for this node while it switches; see
+    /// [`KnownPeers::set_auth_keys`].
+    pub fn set_auth_private_key(&self, auth_private_key: Option<AuthPrivateKey>) {
+        self.0
+            .endpoint
+            .config()
+            .set_auth_private_key(auth_private_key);
     }
 
     pub async fn connect<A: Into<Address>>(&self, addr: A) -> Result<PeerId> {

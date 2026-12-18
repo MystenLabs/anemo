@@ -3,7 +3,7 @@ use bytes::Bytes;
 /// A key a peer authenticates with that is not the Ed25519 key behind its
 /// [`PeerId`](crate::PeerId). The variant names the signature scheme, so another scheme is a new
 /// variant and not a new meaning for the same bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuthPublicKey {
     /// ML-DSA-44 (FIPS 204) public key, 1312 bytes.

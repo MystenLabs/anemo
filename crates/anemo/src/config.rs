@@ -15,7 +15,12 @@ use rustls::server::{ClientHello, ResolvesServerCert, ResolvesServerCertUsingSni
 use rustls::sign::CertifiedKey;
 use rustls::SignatureScheme;
 use serde::{Deserialize, Serialize};
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    num::NonZeroU32,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 /// Configuration for a [`Network`](crate::Network).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -492,17 +497,71 @@ fn crypto_provider(key_exchange: KeyExchange) -> Arc<rustls::crypto::CryptoProvi
     Arc::new(provider)
 }
 
+/// The certs of our separate key, one for each of our server names, if we have an
+/// `auth_private_key` and not [`Authentication::PeerIdKey`]. Every cert resolver shares one, so
+/// the key can change while the network runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AuthCerts(Arc<RwLock<Option<ShownAuthCerts>>>);
+
+/// When we show the cert of our separate key, and the cert for each server name.
+type ShownAuthCerts = (ShowAuthCert, HashMap<String, Arc<CertifiedKey>>);
+
+impl AuthCerts {
+    fn new(auth_private_key: Option<&AuthPrivateKey>, server_names: &[String]) -> Self {
+        let auth_certs = Self::default();
+        auth_certs.set(auth_private_key, server_names);
+        auth_certs
+    }
+
+    /// Handshakes that start after this show the cert of `auth_private_key`, or none.
+    fn set(&self, auth_private_key: Option<&AuthPrivateKey>, server_names: &[String]) {
+        let certs = auth_private_key.map(|auth_private_key| {
+            let show = ShowAuthCert {
+                scheme: auth_private_key.scheme(),
+            };
+            let certs = server_names
+                .iter()
+                .map(|server_name| {
+                    let cert =
+                        EndpointConfigBuilder::generate_auth_cert(auth_private_key, server_name);
+                    // rustls lowercases the SNI it hands the resolver.
+                    (server_name.to_ascii_lowercase(), Arc::new(cert))
+                })
+                .collect();
+            (show, certs)
+        });
+        *self.0.write().unwrap() = certs;
+    }
+
+    /// The cert of our separate key for `server_name`, if we show it to a peer that lists
+    /// `sigschemes`.
+    fn resolve(
+        &self,
+        server_name: &str,
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let certs = self.0.read().unwrap();
+        let (show, certs) = certs.as_ref()?;
+        if !show.to(sigschemes) {
+            return None;
+        }
+        certs.get(&server_name.to_ascii_lowercase()).cloned()
+    }
+}
+
 /// Our certs for one server name: the one of our PeerId key, and the one of a separate key if we
-/// have an `auth_private_key` and not [`Authentication::PeerIdKey`].
+/// have one.
 #[derive(Clone, Debug)]
 pub(crate) struct CertifiedKeys {
+    server_name: String,
     peer_id: Arc<CertifiedKey>,
-    auth: Option<(ShowAuthCert, Arc<CertifiedKey>)>,
+    auth: Option<AuthCerts>,
 }
 
 impl CertifiedKeys {
     fn peer_id_only(&self) -> Self {
         Self {
+            server_name: self.server_name.clone(),
             peer_id: self.peer_id.clone(),
             auth: None,
         }
@@ -533,10 +592,11 @@ impl ResolvesClientCert for CertifiedKeys {
         _root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        Some(match &self.auth {
-            Some((show, auth)) if show.to(sigschemes) => auth.clone(),
-            _ => self.peer_id.clone(),
-        })
+        let auth = self.auth.as_ref();
+        Some(
+            auth.and_then(|auth| auth.resolve(&self.server_name, sigschemes))
+                .unwrap_or_else(|| self.peer_id.clone()),
+        )
     }
 
     fn has_certs(&self) -> bool {
@@ -547,17 +607,16 @@ impl ResolvesClientCert for CertifiedKeys {
 #[derive(Debug)]
 struct ServerCertResolver {
     peer_id: ResolvesServerCertUsingSni,
-    auth: Option<(ShowAuthCert, ResolvesServerCertUsingSni)>,
+    auth: AuthCerts,
 }
 
 impl ResolvesServerCert for ServerCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        match &self.auth {
-            Some((show, auth)) if show.to(client_hello.signature_schemes()) => {
-                auth.resolve(client_hello)
-            }
-            _ => self.peer_id.resolve(client_hello),
-        }
+        let auth = client_hello.server_name().and_then(|server_name| {
+            self.auth
+                .resolve(server_name, client_hello.signature_schemes())
+        });
+        auth.or_else(|| self.peer_id.resolve(client_hello))
     }
 }
 
@@ -722,12 +781,16 @@ impl EndpointConfigBuilder {
             peer_id,
             auth_private_key.as_ref().map(AuthPrivateKey::public_key),
         );
-        let auth = auth_private_key.map(|auth_private_key| {
-            let show = ShowAuthCert {
-                scheme: auth_private_key.scheme(),
-            };
-            (auth_private_key, show)
-        });
+        let alternate_server_name = self.alternate_server_name;
+        let server_names: Vec<String> = [
+            Some(primary_server_name.clone()),
+            alternate_server_name.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain([PROBE_SERVER_NAME.to_owned()])
+        .collect();
+        let auth_certs = AuthCerts::new(auth_private_key.as_ref(), &server_names);
 
         let cert_verifier = Arc::new(CertVerifier {
             server_names: vec![primary_server_name.clone()],
@@ -736,8 +799,7 @@ impl EndpointConfigBuilder {
             peer_id,
         });
         let certified_keys = |server_name: &str| {
-            let auth = auth.as_ref().map(|(key, show)| (key, show));
-            Self::certified_keys(&keypair, auth, server_name, &crypto_provider)
+            Self::certified_keys(&keypair, auth_certs.clone(), server_name, &crypto_provider)
         };
         let primary_certs = Arc::new(certified_keys(&primary_server_name)?);
 
@@ -762,7 +824,6 @@ impl EndpointConfigBuilder {
             CertifiedKeys::clone(&primary_certs),
         );
 
-        let alternate_server_name = self.alternate_server_name;
         let server_config = match alternate_server_name {
             Some(alternate_server_name) => {
                 let alternate_certs = certified_keys(&alternate_server_name)?;
@@ -794,6 +855,8 @@ impl EndpointConfigBuilder {
         Ok(EndpointConfig {
             peer_id,
             client_certs: primary_certs,
+            auth_certs,
+            server_names,
             authentication,
             known_peers,
             crypto_provider,
@@ -839,7 +902,7 @@ impl EndpointConfigBuilder {
 
     fn certified_keys(
         keypair: &ed25519::KeypairBytes,
-        auth: Option<(&AuthPrivateKey, &ShowAuthCert)>,
+        auth: AuthCerts,
         server_name: &str,
         crypto_provider: &rustls::crypto::CryptoProvider,
     ) -> Result<CertifiedKeys> {
@@ -848,14 +911,11 @@ impl EndpointConfigBuilder {
             .key_provider
             .load_private_key(key_der)
             .map_err(|_| anyhow::anyhow!("invalid private key"))?;
-        let auth = auth.map(|(auth_private_key, show)| {
-            let certified_key = Self::generate_auth_cert(auth_private_key, server_name);
-            (show.clone(), Arc::new(certified_key))
-        });
 
         Ok(CertifiedKeys {
+            server_name: server_name.to_owned(),
             peer_id: Arc::new(CertifiedKey::new(vec![peer_id_cert], key)),
-            auth,
+            auth: Some(auth),
         })
     }
 
@@ -864,21 +924,19 @@ impl EndpointConfigBuilder {
         cert_verifier: Arc<CertVerifier>,
         crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> Result<rustls::ServerConfig> {
+        // All server names share one `AuthCerts`.
+        let auth = certs
+            .iter()
+            .find_map(|(_, certs)| certs.auth.clone())
+            .unwrap_or_default();
         let mut server_cert_resolver = ServerCertResolver {
             peer_id: ResolvesServerCertUsingSni::new(),
-            auth: None,
+            auth,
         };
         for (server_name, certs) in certs {
             server_cert_resolver
                 .peer_id
                 .add(&server_name, CertifiedKey::clone(&certs.peer_id))?;
-            if let Some((show, auth)) = &certs.auth {
-                server_cert_resolver
-                    .auth
-                    .get_or_insert_with(|| (show.clone(), ResolvesServerCertUsingSni::new()))
-                    .1
-                    .add(&server_name, CertifiedKey::clone(auth))?;
-            }
         }
 
         let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider)
@@ -943,6 +1001,9 @@ pub(crate) struct EndpointConfig {
     peer_id: PeerId,
     // Store client certificates for outbound connections initiation
     client_certs: Arc<CertifiedKeys>,
+    auth_certs: AuthCerts,
+    // Every server name we have certs for, to make the certs of a new separate key.
+    server_names: Vec<String>,
     authentication: Authentication,
     known_peers: KnownPeers,
     crypto_provider: Arc<rustls::crypto::CryptoProvider>,
@@ -969,6 +1030,18 @@ impl EndpointConfig {
 
     pub fn server_name(&self) -> &str {
         &self.server_name
+    }
+
+    /// Replaces the separate key we show, for handshakes that start after this. Connections
+    /// already open keep the cert they were set up with. A `PeerIdKey` node shows none.
+    pub fn set_auth_private_key(&self, auth_private_key: Option<AuthPrivateKey>) {
+        let auth_private_key =
+            auth_private_key.filter(|_| self.authentication == Authentication::SeparateKey);
+        let auth_key = auth_private_key.as_ref().map(AuthPrivateKey::public_key);
+        self.known_peers.set_shown_auth_key(auth_key, || {
+            self.auth_certs
+                .set(auth_private_key.as_ref(), &self.server_names)
+        });
     }
 
     /// Shared with the network, since the records decide which certs are listed, shown and
@@ -1152,13 +1225,7 @@ mod tests {
         }
 
         fn certified_keys(&self, provider: &CryptoProvider) -> CertifiedKeys {
-            let auth = self.auth_private_key.as_ref().map(|auth_private_key| {
-                let show = ShowAuthCert {
-                    scheme: auth_private_key.scheme(),
-                };
-                (auth_private_key, show)
-            });
-            let auth = auth.as_ref().map(|(key, show)| (*key, show));
+            let auth = AuthCerts::new(self.auth_private_key.as_ref(), &[SERVER_NAME.to_owned()]);
             EndpointConfigBuilder::certified_keys(&self.keypair, auth, SERVER_NAME, provider)
                 .unwrap()
         }

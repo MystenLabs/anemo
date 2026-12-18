@@ -22,7 +22,7 @@ mod connection_manager;
 use connection_manager::{
     ActivePeers, ActivePeersRef, ConnectionManager, ConnectionManagerRequest,
 };
-pub use connection_manager::{KnownPeers, SkippedAuthKey};
+pub use connection_manager::{KnownPeers, SkippedAuthKey, MAX_AUTH_KEYS_PER_PEER};
 
 mod peer;
 pub use peer::Peer;
@@ -98,7 +98,7 @@ impl Builder {
     /// Set a Private Key to authenticate with that is separate from the Ed25519 one. The Ed25519
     /// key stays the node's `PeerId`. The certificate of this key names no `PeerId`: a peer takes
     /// it for whichever peer it has this key's [public key](AuthPrivateKey::public_key) on record
-    /// for, and once it has, it takes nothing else from this node. Optional.
+    /// for, and once it has, it takes no other certificate from this node. Optional.
     ///
     /// The node shows the certificate of this key to peers that list its scheme, which a peer
     /// does once it has keys on record (see [`KnownPeers::set_auth_keys`]). The rest, like a peer
@@ -106,11 +106,11 @@ impl Builder {
     /// key on record refuses it, and the dial falls back to the Ed25519 certificate. So the key
     /// can be set ahead of time, and peers take it once they record it.
     ///
-    /// A peer with a key on record for this node takes no other, so rotating it takes a restart
-    /// with the new key once peers record it.
+    /// To rotate it, peers record the new key next to the old one, the node switches with
+    /// [`Network::set_auth_private_key`], and peers then drop the old key.
     ///
     /// Guard it like the Ed25519 key: it alone is enough to connect as this node to peers that
-    /// have it on record, until they record another one.
+    /// have it on record, until they drop it from their records.
     pub fn auth_private_key(mut self, auth_private_key: AuthPrivateKey) -> Self {
         self.auth_private_key = Some(auth_private_key);
         self
@@ -317,14 +317,14 @@ impl Builder {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeOutcome {
-    /// The address was reachable and the server's identity matched the expected [`PeerId`]. If a
-    /// key is recorded for that peer, the server showed it.
+    /// The address was reachable and the server's identity matched the expected [`PeerId`]. If
+    /// keys are recorded for that peer, the server showed one of them.
     Reachable,
     /// A connection could not be established (e.g. no route, nothing listening).
     Unreachable,
     /// A connection was reached at the transport level but TLS verification failed — for a probe
     /// with an explicit expected peer id, this means the server's identity did not match. Also
-    /// when the server did not show the key recorded for that peer, or its key is on record for
+    /// when the server did not show a key recorded for that peer, or its key is on record for
     /// another peer or for none.
     WrongIdentity,
     /// The address could not be resolved or used to initiate a connection.
@@ -388,6 +388,21 @@ impl Network {
 
     pub fn known_peers(&self) -> &KnownPeers {
         self.0.known_peers()
+    }
+
+    /// Replaces the separate key this node authenticates with, or removes it with `None`, the
+    /// way [`Builder::auth_private_key`] sets it at start. Handshakes that start after this use
+    /// the new key. Connections already open keep the cert they were set up with, since a peer
+    /// checks a cert only in the handshake.
+    ///
+    /// To rotate the key without peers turning the node away, peers keep both the old and the
+    /// new key on record for this node while it switches; see
+    /// [`KnownPeers::set_auth_keys`].
+    pub fn set_auth_private_key(&self, auth_private_key: Option<AuthPrivateKey>) {
+        self.0
+            .endpoint
+            .config()
+            .set_auth_private_key(auth_private_key);
     }
 
     pub async fn connect<A: Into<Address>>(&self, addr: A) -> Result<PeerId> {

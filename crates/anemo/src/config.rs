@@ -524,7 +524,8 @@ impl AuthCerts {
                 .map(|server_name| {
                     let cert =
                         EndpointConfigBuilder::generate_auth_cert(auth_private_key, server_name);
-                    (server_name.clone(), Arc::new(cert))
+                    // rustls lowercases the SNI it hands the resolver.
+                    (server_name.to_ascii_lowercase(), Arc::new(cert))
                 })
                 .collect();
             (show, certs)
@@ -544,7 +545,7 @@ impl AuthCerts {
         if !show.to(sigschemes) {
             return None;
         }
-        certs.get(server_name).cloned()
+        certs.get(&server_name.to_ascii_lowercase()).cloned()
     }
 }
 
@@ -1036,10 +1037,11 @@ impl EndpointConfig {
     pub fn set_auth_private_key(&self, auth_private_key: Option<AuthPrivateKey>) {
         let auth_private_key =
             auth_private_key.filter(|_| self.authentication == Authentication::SeparateKey);
-        self.auth_certs
-            .set(auth_private_key.as_ref(), &self.server_names);
-        self.known_peers
-            .set_shown_auth_key(auth_private_key.as_ref().map(AuthPrivateKey::public_key));
+        let auth_key = auth_private_key.as_ref().map(AuthPrivateKey::public_key);
+        self.known_peers.set_shown_auth_key(auth_key, || {
+            self.auth_certs
+                .set(auth_private_key.as_ref(), &self.server_names)
+        });
     }
 
     /// Shared with the network, since the records decide which certs are listed, shown and

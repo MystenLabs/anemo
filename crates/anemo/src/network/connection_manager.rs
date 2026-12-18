@@ -14,7 +14,7 @@ use std::{
     convert::Infallible,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::Instant,
 };
@@ -876,7 +876,8 @@ impl ActivePeersInner {
 pub enum SkippedAuthKey {
     /// The key does not have the length of its scheme.
     WrongLength,
-    /// The peer is listed with more than [`MAX_AUTH_KEYS_PER_PEER`] distinct usable keys.
+    /// The peer is listed with more than [`MAX_AUTH_KEYS_PER_PEER`] distinct usable keys. It
+    /// keeps the first [`MAX_AUTH_KEYS_PER_PEER`] of them, in the order they were listed.
     SeveralKeys,
     /// The key is also listed for this other peer, so a certificate of it could stand for either.
     SharedWith(PeerId),
@@ -902,6 +903,9 @@ pub struct KnownPeers {
     node: Option<PeerId>,
     // The separate key the node shows, if any. It changes with `Network::set_auth_private_key`.
     shown_auth_key: Arc<RwLock<Option<AuthPublicKey>>>,
+    // Held while the records or the shown key change, so the own-key check sees both as they
+    // end up.
+    auth_update: Arc<Mutex<()>>,
     // Wakes the connection manager to drop connections whose cert the new keys no longer take.
     // `notify_one` keeps a permit, so a change made while the manager is busy is not missed.
     pub(crate) auth_keys_changed: Arc<tokio::sync::Notify>,
@@ -931,9 +935,16 @@ impl KnownPeers {
         }
     }
 
-    /// Records that the node now shows `auth_key`, and warns if the records turn it away.
-    pub(crate) fn set_shown_auth_key(&self, auth_key: Option<AuthPublicKey>) {
+    /// Runs `show`, which makes the node show `auth_key`, records that it does, and warns if the
+    /// records turn it away.
+    pub(crate) fn set_shown_auth_key(&self, auth_key: Option<AuthPublicKey>, show: impl FnOnce()) {
+        let _update = self.auth_update.lock().unwrap();
+        show();
         *self.shown_auth_key.write().unwrap() = auth_key;
+        self.warn_on_own_key_problem();
+    }
+
+    fn warn_on_own_key_problem(&self) {
         let auth_keys = self.auth_keys.read().unwrap();
         if let (Some(own), Some(problem)) = (&self.node, self.own_key_problem(&auth_keys)) {
             warn!(peer_id = %own, "{problem}");
@@ -956,13 +967,17 @@ impl KnownPeers {
     ///
     /// A key that can't be used is left out with a warning, and the peer keeps its other keys: a
     /// key of the wrong length, or a key listed for two peers, which then holds for neither. A
-    /// peer listed with more than [`MAX_AUTH_KEYS_PER_PEER`] usable keys is skipped as a whole.
-    /// A peer left with no key connects with its `PeerId` key alone, like one with no key here,
-    /// even if it had a key before.
+    /// peer listed with more than [`MAX_AUTH_KEYS_PER_PEER`] usable keys keeps the first ones
+    /// listed. A peer left with no key connects with its `PeerId` key alone, like one with no key
+    /// here, even if it had a key before.
     ///
-    /// Returns the peers left with no key, with the reason. Any of them is worth an alert: if
-    /// every key is skipped, say because all have the wrong encoding, no peer has to show a
-    /// separate key anymore.
+    /// Anemo before this took one key per peer, and dropped a peer listed with two. List two keys
+    /// for a peer only once every node that uses these records runs a version that takes them,
+    /// or nodes that don't take that peer by its `PeerId` key alone.
+    ///
+    /// Returns the peers left with no key, and those listed with too many keys, with the reason.
+    /// Any of them is worth an alert: if every key is skipped, say because all have the wrong
+    /// encoding, no peer has to show a separate key anymore.
     ///
     /// If none of the keys set for this node is the one it shows, or it shows none, this logs a
     /// warning: peers that use the same record turn the node away. It also warns if the key this
@@ -976,9 +991,18 @@ impl KnownPeers {
         &self,
         auth_keys: impl IntoIterator<Item = (PeerId, AuthPublicKey)>,
     ) -> HashMap<PeerId, SkippedAuthKey> {
-        let mut listed: HashMap<PeerId, Vec<AuthPublicKey>> = HashMap::new();
+        let _update = self.auth_update.lock().unwrap();
+        // In the order listed, so the keys kept and the peer named for a shared key don't depend
+        // on hashing.
+        let mut listed: Vec<(PeerId, Vec<AuthPublicKey>)> = Vec::new();
         for (peer_id, key) in auth_keys {
-            let keys = listed.entry(peer_id).or_default();
+            let keys = match listed.iter_mut().find(|(p, _)| *p == peer_id) {
+                Some((_, keys)) => keys,
+                None => {
+                    listed.push((peer_id, Vec::new()));
+                    &mut listed.last_mut().unwrap().1
+                }
+            };
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -1010,9 +1034,11 @@ impl KnownPeers {
             }
             if usable.len() > MAX_AUTH_KEYS_PER_PEER {
                 let reason = SkippedAuthKey::SeveralKeys;
-                warn!(%peer_id, ?reason, "skipping the keys of this peer");
+                warn!(%peer_id, ?reason, "keeping only the first keys of this peer");
                 skipped.insert(*peer_id, reason);
-            } else if usable.is_empty() {
+                usable.truncate(MAX_AUTH_KEYS_PER_PEER);
+            }
+            if usable.is_empty() {
                 skipped.insert(
                     *peer_id,
                     last_reason.expect("a listed peer has at least one key"),
@@ -1022,15 +1048,13 @@ impl KnownPeers {
             }
         }
 
-        // Both ends only log the refusals at debug.
-        if let (Some(own), Some(problem)) = (&self.node, self.own_key_problem(&new)) {
-            warn!(peer_id = %own, "{problem}");
-        }
         // Before the keys, so we never list a scheme we don't take yet.
         if !new.is_empty() {
             self.had_auth_keys.store(true, Ordering::Release);
         }
         *self.auth_keys.write().unwrap() = new;
+        // Both ends only log the refusals at debug.
+        self.warn_on_own_key_problem();
         self.auth_keys_changed.notify_one();
         skipped
     }
@@ -1127,7 +1151,7 @@ impl KnownPeers {
             CertKey::PeerId(peer_id) => {
                 if recorded_keys.is_some_and(|keys| keys.contains_key(peer_id)) {
                     return Err(anyhow::anyhow!(
-                        "peer {peer_id} did not show the key recorded for it"
+                        "peer {peer_id} did not show a key recorded for it"
                     ));
                 }
                 Ok(*peer_id)
@@ -1221,12 +1245,10 @@ mod tests {
         assert_eq!(stands_for(CertKey::Auth(key(4))), Some(peer_id));
         assert_eq!(stands_for(CertKey::PeerId(peer_id)), None);
 
-        // Dropping the old key leaves only the new one.
         assert!(known_peers.set_auth_keys([(peer_id, key(4))]).is_empty());
         assert_eq!(stands_for(CertKey::Auth(key(3))), None);
         assert_eq!(stands_for(CertKey::Auth(key(4))), Some(peer_id));
 
-        // Another peer's key never stands for this one.
         assert!(known_peers
             .set_auth_keys([(peer_id, key(3)), (peer_id, key(4)), (other, key(5))])
             .is_empty());
@@ -1261,21 +1283,25 @@ mod tests {
             (peer(7), key(7)),
             (peer(7), wrapped.clone()),
         ]);
-        // Key 2 is listed for peers 2, 3 and 6, so each names one of the others.
-        let shared_with = |byte| match skipped.get(&peer(byte)) {
-            Some(SharedWith(other)) => Some(*other),
-            _ => None,
-        };
-        assert!(matches!(shared_with(2), Some(p) if p == peer(3) || p == peer(6)));
-        assert!(matches!(shared_with(3), Some(p) if p == peer(2) || p == peer(6)));
-        assert_eq!(skipped.get(&peer(4)), Some(&SeveralKeys));
-        assert_eq!(skipped.get(&peer(5)), Some(&WrongLength));
-        assert_eq!(skipped.len(), 4);
+        // Key 2 is listed for peers 2, 3 and 6. Each names the first other peer listed with it.
+        assert_eq!(
+            skipped,
+            HashMap::from([
+                (peer(2), SharedWith(peer(3))),
+                (peer(3), SharedWith(peer(2))),
+                (peer(4), SeveralKeys),
+                (peer(5), WrongLength),
+            ])
+        );
         assert_eq!(known_peers.auth_keys(&peer(1)), vec![key(1)]);
+        // Too many keys still holds the peer to the first ones listed.
+        assert_eq!(known_peers.auth_keys(&peer(4)), vec![key(3), key(4)]);
+        let stands_for = known_peers.peer_id_for(&CertKey::PeerId(peer(4)));
+        assert!(stands_for.is_err());
         assert_eq!(known_peers.auth_keys(&peer(6)), vec![key(6)]);
         assert_eq!(known_peers.auth_keys(&peer(7)), vec![key(7)]);
-        // A skipped peer loses the key it had, and is back to its PeerId key.
-        for byte in 2..=5 {
+        // A peer left with no key loses the key it had, and is back to its PeerId key.
+        for byte in [2, 3, 5] {
             assert!(known_peers.auth_keys(&peer(byte)).is_empty());
             let stands_for = known_peers.peer_id_for(&CertKey::PeerId(peer(byte)));
             assert_eq!(stands_for.ok(), Some(peer(byte)));

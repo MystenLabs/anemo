@@ -1450,8 +1450,6 @@ fn set_records(network: &Network, records: &[(PeerId, &AuthPublicKey)]) {
 /// connections use the new key from the switch on.
 #[tokio::test]
 async fn node_rotates_its_key_while_peers_have_both_on_record() -> Result<()> {
-    use crate::types::{DisconnectReason, PeerEvent::*};
-
     let _guard = crate::init_tracing_for_testing();
 
     let quiet = Config {
@@ -1485,7 +1483,7 @@ async fn node_rotates_its_key_while_peers_have_both_on_record() -> Result<()> {
 
     node.connect_with_peer_id(peer.local_addr(), peer_id)
         .await?;
-    assert_eq!(NewPeer(node_id), peer_events.recv().await?);
+    assert_eq!(PeerEvent::NewPeer(node_id), peer_events.recv().await?);
     node.set_auth_private_key(Some(new_private_key));
     assert_eq!(peer.peers(), vec![node_id]);
 
@@ -1494,7 +1492,7 @@ async fn node_rotates_its_key_while_peers_have_both_on_record() -> Result<()> {
     let lost = tokio::time::timeout(Duration::from_secs(2), peer_events.recv()).await;
     assert_eq!(
         lost.unwrap()?,
-        LostPeer(node_id, DisconnectReason::Requested)
+        PeerEvent::LostPeer(node_id, crate::types::DisconnectReason::Requested)
     );
 
     connect_both_ways(&node, &peer).await?;
@@ -1563,6 +1561,33 @@ async fn peer_id_key_authentication_ignores_a_key_set_while_running() -> Result<
         .unwrap_err();
 
     Ok(())
+}
+
+/// rustls lowercases the server name a peer dials, so a node whose server name has capitals
+/// still shows the cert of its separate key.
+#[tokio::test]
+async fn separate_key_is_shown_under_a_server_name_with_capitals() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let build = |private_key: &AuthPrivateKey| {
+        Network::bind("localhost:0")
+            .random_private_key()
+            .auth_private_key(private_key.clone())
+            .server_name("Test")
+            .alternate_server_name("Alternate")
+            .start(echo_service())
+    };
+    let (key_1, key_2) = (random_auth_private_key(), random_auth_private_key());
+    let (network_1, network_2) = (build(&key_1)?, build(&key_2)?);
+    let (public_1, public_2) = (key_1.public_key(), key_2.public_key());
+    let records = [
+        (network_1.peer_id(), &public_1),
+        (network_2.peer_id(), &public_2),
+    ];
+    set_records(&network_1, &records);
+    set_records(&network_2, &records);
+
+    connect_both_ways(&network_1, &network_2).await
 }
 
 fn build_network_with_config(config: Config) -> Result<Network> {

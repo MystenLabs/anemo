@@ -56,8 +56,8 @@ pub(crate) struct ConnectionManager {
     connection_handlers: JoinSet<()>,
 
     /// A map of all the inflight attempts to establish outbound connections started internally due
-    /// to a peer being configured as a KnownPeer.
-    pending_dials: HashMap<PeerId, oneshot::Receiver<Result<PeerId>>>,
+    /// to a peer being configured as a KnownPeer, with the count of auth changes when each started.
+    pending_dials: HashMap<PeerId, (oneshot::Receiver<Result<PeerId>>, u64)>,
     dial_backoff_states: HashMap<PeerId, DialBackoffState>,
 
     /// Per-source-IP rate limiter for admitting new inbound connections.
@@ -417,6 +417,15 @@ impl ConnectionManager {
                 if let Some(oneshot) = maybe_oneshot {
                     let _ = oneshot.send(Err(e));
                 }
+                // Redials now a peer whose dial started before the keys changed, rather than at
+                // the next check.
+                let auth_changes = self.known_peers.auth_changes();
+                if target_peer_id
+                    .and_then(|peer_id| self.pending_dials.get(&peer_id))
+                    .is_some_and(|(_, dial_auth_changes)| *dial_auth_changes != auth_changes)
+                {
+                    self.handle_connectivity_check(std::time::Instant::now(), false);
+                }
             }
         }
     }
@@ -440,52 +449,63 @@ impl ConnectionManager {
 
     // TODO maybe look into marking an address as invalid if we weren't able to connect due to a
     // mismatching cryptographic identity
-    /// `auth_changed` clears the dial backoff, since a peer that turned us away under the old
-    /// keys may take us under the new ones.
+    /// `auth_changed` ends the dial backoff, since a peer that turned us away under the old keys
+    /// may take us under the new ones.
     fn handle_connectivity_check(&mut self, now: std::time::Instant, auth_changed: bool) {
+        let auth_changes = self.known_peers.auth_changes();
         // Drain any completed dials by checking if the oneshot channel has been filled or not
         self.pending_dials
-            .retain(|peer_id, oneshot| match oneshot.try_recv() {
-                // We were able to successfully dial the Peer
-                Ok(Ok(returned_peer_id)) => {
-                    debug_assert_eq!(peer_id, &returned_peer_id);
+            .retain(
+                |peer_id, (oneshot, dial_auth_changes)| match oneshot.try_recv() {
+                    // We were able to successfully dial the Peer
+                    Ok(Ok(returned_peer_id)) => {
+                        debug_assert_eq!(peer_id, &returned_peer_id);
 
-                    self.dial_backoff_states.remove(peer_id);
-                    false
-                }
-
-                // Dialing failed for some reason
-                Ok(Err(_)) => {
-                    match self.dial_backoff_states.entry(*peer_id) {
-                        Entry::Occupied(mut entry) => {
-                            entry.get_mut().update(
-                                now,
-                                self.config.connection_backoff(),
-                                self.config.max_connection_backoff(),
-                            );
-                        }
-                        Entry::Vacant(entry) => {
-                            entry.insert(DialBackoffState::new(
-                                now,
-                                self.config.connection_backoff(),
-                                self.config.max_connection_backoff(),
-                            ));
-                        }
+                        self.dial_backoff_states.remove(peer_id);
+                        false
                     }
 
-                    false
-                }
+                    // Dialing failed for some reason
+                    Ok(Err(_)) => {
+                        match self.dial_backoff_states.entry(*peer_id) {
+                            Entry::Occupied(mut entry) => {
+                                entry.get_mut().update(
+                                    now,
+                                    self.config.connection_backoff(),
+                                    self.config.max_connection_backoff(),
+                                );
+                            }
+                            Entry::Vacant(entry) => {
+                                entry.insert(DialBackoffState::new(
+                                    now,
+                                    self.config.connection_backoff(),
+                                    self.config.max_connection_backoff(),
+                                ));
+                            }
+                        }
+                        // The dial started before the keys changed, so it says nothing about how the
+                        // peer takes us under the new ones.
+                        if *dial_auth_changes != auth_changes {
+                            self.dial_backoff_states.get_mut(peer_id).unwrap().backoff = now;
+                        }
 
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    panic!("BUG: connection-manager never finished dialing a peer")
-                }
+                        false
+                    }
 
-                // Dialing is in progress
-                Err(oneshot::error::TryRecvError::Empty) => true,
-            });
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        panic!("BUG: connection-manager never finished dialing a peer")
+                    }
 
+                    // Dialing is in progress
+                    Err(oneshot::error::TryRecvError::Empty) => true,
+                },
+            );
+
+        // Keeps the attempts, which pick the address to dial next.
         if auth_changed {
-            self.dial_backoff_states.clear();
+            for state in self.dial_backoff_states.values_mut() {
+                state.backoff = now;
+            }
         }
 
         self.drop_connections_with_stale_certs();
@@ -504,7 +524,7 @@ impl ConnectionManager {
                     && !self.pending_dials.contains_key(&peer_info.peer_id) // There is no pending dial to this node.
                     && self.dial_backoff_states  // check that `now` is after the backoff time, if it exists
                         .get(&peer_info.peer_id)
-                        .map(|state| now > state.backoff)
+                        .map(|state| now >= state.backoff)
                         .unwrap_or(true)
                 })
                 .cloned()
@@ -533,7 +553,8 @@ impl ConnectionManager {
 
             let address = peer.address.remove(idx);
             self.dial_peer(address, Some(peer.peer_id), sender);
-            self.pending_dials.insert(peer.peer_id, receiver);
+            self.pending_dials
+                .insert(peer.peer_id, (receiver, auth_changes));
         }
 
         // Clean up rate limiter buckets.
@@ -918,6 +939,9 @@ pub struct KnownPeers {
     shown_auth_key: Arc<RwLock<Option<AuthPublicKey>>>,
     // Counts changes of `shown_auth_key`, so a dial can tell that the key changed while it ran.
     shown_auth_key_changes: Arc<AtomicU64>,
+    // Counts changes of `auth_keys` or `shown_auth_key`, so the connection manager can tell that
+    // a dial started before one.
+    auth_changes: Arc<AtomicU64>,
     // Held while the records or the shown key change, so the own-key check sees both as they
     // end up.
     auth_update: Arc<Mutex<()>>,
@@ -962,11 +986,20 @@ impl KnownPeers {
         *self.shown_auth_key.write().unwrap() = auth_key;
         self.shown_auth_key_changes.fetch_add(1, Ordering::AcqRel);
         self.warn_on_own_key_problem();
-        self.auth_keys_changed.notify_one();
+        self.auth_changed();
     }
 
     pub(crate) fn shown_auth_key_changes(&self) -> u64 {
         self.shown_auth_key_changes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn auth_changes(&self) -> u64 {
+        self.auth_changes.load(Ordering::Acquire)
+    }
+
+    fn auth_changed(&self) {
+        self.auth_changes.fetch_add(1, Ordering::AcqRel);
+        self.auth_keys_changed.notify_one();
     }
 
     fn warn_on_own_key_problem(&self) {
@@ -1016,7 +1049,6 @@ impl KnownPeers {
         &self,
         auth_keys: impl IntoIterator<Item = (PeerId, AuthPublicKey)>,
     ) -> HashMap<PeerId, SkippedAuthKey> {
-        let _update = self.auth_update.lock().unwrap();
         // In the order listed, so the keys kept and the peer named for a shared key don't depend
         // on hashing.
         let mut listed: Vec<(PeerId, Vec<AuthPublicKey>)> = Vec::new();
@@ -1067,14 +1099,18 @@ impl KnownPeers {
             }
         }
 
+        let _update = self.auth_update.lock().unwrap();
         // Before the keys, so we never list a scheme we don't take yet.
         if !new.is_empty() {
             self.had_auth_keys.store(true, Ordering::Release);
         }
+        let changed = *self.auth_keys.read().unwrap() != new;
         *self.auth_keys.write().unwrap() = new;
         // Both ends only log the refusals at debug.
         self.warn_on_own_key_problem();
-        self.auth_keys_changed.notify_one();
+        if changed {
+            self.auth_changed();
+        }
         skipped
     }
 
@@ -1272,6 +1308,24 @@ mod tests {
             .set_auth_keys([(peer_id, key(3)), (peer_id, key(4)), (other, key(5))])
             .is_empty());
         assert_eq!(stands_for(CertKey::Auth(key(5))), Some(other));
+    }
+
+    #[test]
+    fn only_a_change_of_records_or_shown_key_counts() {
+        let peer_id = PeerId([1; 32]);
+        let known_peers = KnownPeers::for_node(Authentication::SeparateKey, peer_id, Some(key(1)));
+        let records = [(peer_id, key(1)), (PeerId([2; 32]), key(2))];
+
+        assert!(known_peers.set_auth_keys(records.clone()).is_empty());
+        let changes = known_peers.auth_changes();
+        assert!(known_peers.set_auth_keys(records).is_empty());
+        known_peers.set_shown_auth_key(Some(key(1)), || {});
+        assert_eq!(known_peers.auth_changes(), changes);
+
+        known_peers.set_shown_auth_key(Some(key(3)), || {});
+        assert_eq!(known_peers.auth_changes(), changes + 1);
+        assert!(known_peers.set_auth_keys([(peer_id, key(3))]).is_empty());
+        assert_eq!(known_peers.auth_changes(), changes + 2);
     }
 
     #[test]

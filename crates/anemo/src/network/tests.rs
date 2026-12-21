@@ -1483,7 +1483,8 @@ async fn node_rotates_its_key_while_peers_have_both_on_record() -> Result<()> {
 
     node.connect_with_peer_id(peer.local_addr(), peer_id)
         .await?;
-    assert_eq!(PeerEvent::NewPeer(node_id), peer_events.recv().await?);
+    let connected = tokio::time::timeout(Duration::from_secs(2), peer_events.recv()).await;
+    assert_eq!(connected.unwrap()?, PeerEvent::NewPeer(node_id));
     node.set_auth_private_key(Some(new_private_key));
     assert_eq!(peer.peers(), vec![node_id]);
 
@@ -1622,13 +1623,14 @@ async fn dial_retries_with_a_key_set_during_the_dial() -> Result<()> {
     Ok(())
 }
 
-/// If the peer turns the new key away as well, the dial falls back to the cert of the PeerId key.
 #[tokio::test]
 async fn dial_falls_back_to_the_peer_id_key_if_the_new_key_is_turned_away() -> Result<()> {
     let _guard = crate::init_tracing_for_testing();
 
     let (node, endpoint, dial) =
         dial_turned_away_during_a_key_switch(random_auth_private_key()).await?;
+    // A record for another peer only, so the endpoint turns the new key away too but takes the
+    // node's PeerId cert.
     let other_key = unheld_key(1);
     set_endpoint_records(&endpoint, &[(PeerId([1; 32]), &other_key)]);
 
@@ -1682,6 +1684,56 @@ async fn dial_turned_away_during_a_key_switch(
     connection.close_for_no_record_for_key();
 
     Ok((node, endpoint, dial))
+}
+
+/// A background dial that fails after the node switched keys is redialed right away, not after
+/// the dial backoff.
+#[tokio::test]
+async fn dial_running_during_a_key_switch_is_redialed_right_away() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let (node, old_key) = build_network_with_auth_key(Config {
+        connectivity_check_interval_ms: Some(60_000),
+        connection_backoff_ms: Some(60_000),
+        ..Default::default()
+    })?;
+    let new_private_key = random_auth_private_key();
+    let new_key = new_private_key.public_key();
+    let config = crate::config::EndpointConfig::random("test");
+    let socket = std::net::UdpSocket::bind("localhost:0")?;
+    let endpoint = crate::endpoint::Endpoint::new(config, socket)?;
+    set_endpoint_records(&endpoint, &[(node.peer_id(), &old_key)]);
+    let mut node_events = node.subscribe()?.0;
+
+    node.known_peers().insert(crate::types::PeerInfo {
+        peer_id: endpoint.peer_id(),
+        affinity: crate::types::PeerAffinity::High,
+        address: vec![endpoint.local_addr().into()],
+    });
+    // A records change starts a connectivity check, which dials the endpoint.
+    set_records(
+        &node,
+        &[
+            (node.peer_id(), &old_key),
+            (PeerId([1; 32]), &unheld_key(1)),
+        ],
+    );
+    let connection = accept_within_seconds(&endpoint).await?.accept()?.await?;
+
+    node.set_auth_private_key(Some(new_private_key));
+    set_endpoint_records(&endpoint, &[(node.peer_id(), &new_key)]);
+    connection.close();
+
+    let connection = accept_within_seconds(&endpoint).await?.accept()?.await?;
+    assert_eq!(
+        connection.cert_key(),
+        &crate::crypto::CertKey::Auth(new_key)
+    );
+    super::wire::handshake(connection).await?;
+    let connected = tokio::time::timeout(Duration::from_secs(5), node_events.recv()).await;
+    assert_eq!(connected.unwrap()?, PeerEvent::NewPeer(endpoint.peer_id()));
+
+    Ok(())
 }
 
 async fn accept_within_seconds(

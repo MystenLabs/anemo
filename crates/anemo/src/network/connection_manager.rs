@@ -13,7 +13,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     convert::Infallible,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Instant,
@@ -135,13 +135,13 @@ impl ConnectionManager {
         loop {
             tokio::select! {
                 now = interval.tick() => {
-                    self.handle_connectivity_check(now.into_std());
+                    self.handle_connectivity_check(now.into_std(), false);
                 }
                 // Also redials the peers whose connections the new keys drop, not at the next
                 // check. Which of two simultaneous dials survives does not depend on the keys,
                 // so the one kept may be one they drop.
                 () = auth_keys_changed.notified() => {
-                    self.handle_connectivity_check(std::time::Instant::now());
+                    self.handle_connectivity_check(std::time::Instant::now(), true);
                 }
                 maybe_request = self.mailbox.recv() => {
                     // Once all handles to the ConnectionManager's mailbox have been dropped this
@@ -440,7 +440,9 @@ impl ConnectionManager {
 
     // TODO maybe look into marking an address as invalid if we weren't able to connect due to a
     // mismatching cryptographic identity
-    fn handle_connectivity_check(&mut self, now: std::time::Instant) {
+    /// `auth_changed` clears the dial backoff, since a peer that turned us away under the old
+    /// keys may take us under the new ones.
+    fn handle_connectivity_check(&mut self, now: std::time::Instant, auth_changed: bool) {
         // Drain any completed dials by checking if the oneshot channel has been filled or not
         self.pending_dials
             .retain(|peer_id, oneshot| match oneshot.try_recv() {
@@ -481,6 +483,10 @@ impl ConnectionManager {
                 // Dialing is in progress
                 Err(oneshot::error::TryRecvError::Empty) => true,
             });
+
+        if auth_changed {
+            self.dial_backoff_states.clear();
+        }
 
         self.drop_connections_with_stale_certs();
 
@@ -562,12 +568,17 @@ impl ConnectionManager {
     ) -> ConnectingOutput {
         let fut = async {
             let socket_addr = target_address.resolve().await?;
+            let known_peers = endpoint.config().known_peers();
+            let shown_auth_key_changes = known_peers.shown_auth_key_changes();
             match Self::dial(&endpoint, socket_addr, peer_id, false).await {
                 // The peer asked for the cert of our separate key and has no record of it, like
                 // when its records trail ours. The cert of our PeerId key it takes as long as it
-                // has no key on record for us.
+                // has no key on record for us. If our key changed during the dial, the peer may
+                // take the new one instead.
                 Err(e) if Self::refused_our_separate_key(&e) => {
-                    Self::dial(&endpoint, socket_addr, peer_id, true).await
+                    let peer_id_cert_only =
+                        known_peers.shown_auth_key_changes() == shown_auth_key_changes;
+                    Self::dial(&endpoint, socket_addr, peer_id, peer_id_cert_only).await
                 }
                 result => result,
             }
@@ -903,10 +914,13 @@ pub struct KnownPeers {
     node: Option<PeerId>,
     // The separate key the node shows, if any. It changes with `Network::set_auth_private_key`.
     shown_auth_key: Arc<RwLock<Option<AuthPublicKey>>>,
+    // Counts changes of `shown_auth_key`, so a dial can tell that the key changed while it ran.
+    shown_auth_key_changes: Arc<AtomicU64>,
     // Held while the records or the shown key change, so the own-key check sees both as they
     // end up.
     auth_update: Arc<Mutex<()>>,
-    // Wakes the connection manager to drop connections whose cert the new keys no longer take.
+    // Wakes the connection manager when the records or the shown key change, to drop
+    // connections whose cert the records no longer take and to redial peers right away.
     // `notify_one` keeps a permit, so a change made while the manager is busy is not missed.
     pub(crate) auth_keys_changed: Arc<tokio::sync::Notify>,
 }
@@ -941,7 +955,13 @@ impl KnownPeers {
         let _update = self.auth_update.lock().unwrap();
         show();
         *self.shown_auth_key.write().unwrap() = auth_key;
+        self.shown_auth_key_changes.fetch_add(1, Ordering::AcqRel);
         self.warn_on_own_key_problem();
+        self.auth_keys_changed.notify_one();
+    }
+
+    pub(crate) fn shown_auth_key_changes(&self) -> u64 {
+        self.shown_auth_key_changes.load(Ordering::Acquire)
     }
 
     fn warn_on_own_key_problem(&self) {

@@ -1568,6 +1568,83 @@ async fn peer_id_key_authentication_ignores_a_key_set_while_running() -> Result<
     Ok(())
 }
 
+/// A peer that turned the node's old key away is redialed as soon as the node switches to a key
+/// the peer has on record, not when the dial backoff ends.
+#[tokio::test]
+async fn new_key_redials_a_peer_in_backoff_right_away() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let (node, _) = build_network_with_auth_key(Config {
+        connectivity_check_interval_ms: Some(100),
+        connection_backoff_ms: Some(60_000),
+        ..Default::default()
+    })?;
+    let (peer, _) = build_network_with_auth_key(Config::default())?;
+    let new_private_key = random_auth_private_key();
+    record_auth_key(&peer, node.peer_id(), &new_private_key.public_key());
+    let mut node_events = node.subscribe()?.0;
+
+    node.known_peers().insert(crate::types::PeerInfo {
+        peer_id: peer.peer_id(),
+        affinity: crate::types::PeerAffinity::High,
+        address: vec![peer.local_addr().into()],
+    });
+    // Long enough for a connectivity check to dial the peer and fail.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(node.peers().is_empty());
+
+    node.set_auth_private_key(Some(new_private_key));
+    let connected = tokio::time::timeout(Duration::from_secs(5), node_events.recv()).await;
+    assert_eq!(connected.unwrap()?, PeerEvent::NewPeer(peer.peer_id()));
+
+    Ok(())
+}
+
+/// A dial whose separate key is turned away retries with the node's new key if the key changed
+/// during the dial, not with the cert of its PeerId key.
+#[tokio::test]
+async fn dial_retries_with_a_key_set_during_the_dial() -> Result<()> {
+    let _guard = crate::init_tracing_for_testing();
+
+    let (node, _) = build_network_with_auth_key(Config::default())?;
+    let new_private_key = random_auth_private_key();
+    // A bare endpoint, so it can hold back the refusal until the node has switched keys.
+    let config = crate::config::EndpointConfig::random("test");
+    let peer_id = config.peer_id();
+    let socket = std::net::UdpSocket::bind("localhost:0")?;
+    let endpoint = crate::endpoint::Endpoint::new(config, socket)?;
+    record_auth_key_for_endpoint(&endpoint, node.peer_id(), &new_private_key.public_key());
+
+    let dial = tokio::spawn({
+        let node = node.clone();
+        let address = endpoint.local_addr();
+        async move { node.connect_with_peer_id(address, peer_id).await }
+    });
+    let refused = endpoint.accept().await.unwrap().accept()?;
+    // Gives the node time to show the cert of its old key.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    node.set_auth_private_key(Some(new_private_key));
+    refused.await.unwrap_err();
+
+    let connection = endpoint.accept().await.unwrap().accept()?.await?;
+    assert_eq!(connection.peer_id(), node.peer_id());
+    super::wire::handshake(connection).await?;
+    assert_eq!(dial.await??, peer_id);
+
+    Ok(())
+}
+
+fn record_auth_key_for_endpoint(
+    endpoint: &crate::endpoint::Endpoint,
+    peer_id: PeerId,
+    auth_public_key: &AuthPublicKey,
+) {
+    let skipped = endpoint
+        .known_peers()
+        .set_auth_keys([(peer_id, auth_public_key.clone())]);
+    assert!(skipped.is_empty(), "{skipped:?}");
+}
+
 /// rustls lowercases the server name a peer dials, so a node whose server name has capitals
 /// still shows the cert of its separate key.
 #[tokio::test]

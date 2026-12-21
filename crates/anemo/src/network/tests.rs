@@ -1487,6 +1487,11 @@ async fn node_rotates_its_key_while_peers_have_both_on_record() -> Result<()> {
     node.set_auth_private_key(Some(new_private_key));
     assert_eq!(peer.peers(), vec![node_id]);
 
+    // New connections use the new key while both are on record.
+    let other = build_network()?;
+    set_records(&other, &[(node_id, &old_key), (node_id, &new_key)]);
+    connect_both_ways(&node, &other).await?;
+
     // Only the new key is on record now, so the connection set up with the old one goes.
     set_records(&peer, &[(node_id, &new_key), (peer_id, &peer_key)]);
     let lost = tokio::time::timeout(Duration::from_secs(2), peer_events.recv()).await;

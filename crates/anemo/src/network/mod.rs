@@ -392,8 +392,8 @@ impl Network {
 
     /// Replaces the separate key this node authenticates with, or removes it with `None`, the
     /// way [`Builder::auth_private_key`] sets it at start. Handshakes that start after this use
-    /// the new key. Connections already open keep the cert they were set up with, since a peer
-    /// checks a cert only in the handshake.
+    /// the new key. Connections already open keep the cert they were set up with, until the
+    /// peer's records no longer take it.
     ///
     /// To rotate the key without peers turning the node away, peers keep both the old and the
     /// new key on record for this node while it switches; see

@@ -570,18 +570,20 @@ impl ConnectionManager {
             let socket_addr = target_address.resolve().await?;
             let known_peers = endpoint.config().known_peers();
             let shown_auth_key_changes = known_peers.shown_auth_key_changes();
-            match Self::dial(&endpoint, socket_addr, peer_id, false).await {
-                // The peer asked for the cert of our separate key and has no record of it, like
-                // when its records trail ours. The cert of our PeerId key it takes as long as it
-                // has no key on record for us. If our key changed during the dial, the peer may
-                // take the new one instead.
-                Err(e) if Self::refused_our_separate_key(&e) => {
-                    let peer_id_cert_only =
-                        known_peers.shown_auth_key_changes() == shown_auth_key_changes;
-                    Self::dial(&endpoint, socket_addr, peer_id, peer_id_cert_only).await
-                }
-                result => result,
+            let mut result = Self::dial(&endpoint, socket_addr, peer_id, false).await;
+            // The peer asked for the cert of our separate key and has no record of it, like when
+            // its records trail ours. If our key changed during the dial, the peer may take the
+            // new one. The cert of our PeerId key it takes as long as it has no key on record
+            // for us.
+            if Self::refused_our_separate_key(&result)
+                && known_peers.shown_auth_key_changes() != shown_auth_key_changes
+            {
+                result = Self::dial(&endpoint, socket_addr, peer_id, false).await;
             }
+            if Self::refused_our_separate_key(&result) {
+                result = Self::dial(&endpoint, socket_addr, peer_id, true).await;
+            }
+            result
         };
 
         let connecting_result = tokio::time::timeout(config.connect_timeout(), fut)
@@ -631,9 +633,9 @@ impl ConnectionManager {
     }
 
     /// The peer closes right after the handshake, so we see it in the wire handshake.
-    fn refused_our_separate_key(error: &anyhow::Error) -> bool {
+    fn refused_our_separate_key(result: &Result<Connection>) -> bool {
         matches!(
-            error.downcast_ref::<quinn::ConnectionError>(),
+            result.as_ref().err().and_then(|e| e.downcast_ref::<quinn::ConnectionError>()),
             Some(quinn::ConnectionError::ApplicationClosed(close))
                 if close.error_code == crate::connection::NO_RECORD_FOR_KEY
         )
@@ -950,9 +952,12 @@ impl KnownPeers {
     }
 
     /// Runs `show`, which makes the node show `auth_key`, records that it does, and warns if the
-    /// records turn it away.
+    /// records turn it away. Does nothing if the node shows `auth_key` already.
     pub(crate) fn set_shown_auth_key(&self, auth_key: Option<AuthPublicKey>, show: impl FnOnce()) {
         let _update = self.auth_update.lock().unwrap();
+        if *self.shown_auth_key.read().unwrap() == auth_key {
+            return;
+        }
         show();
         *self.shown_auth_key.write().unwrap() = auth_key;
         self.shown_auth_key_changes.fetch_add(1, Ordering::AcqRel);

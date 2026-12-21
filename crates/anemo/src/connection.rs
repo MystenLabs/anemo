@@ -12,7 +12,8 @@ use std::{
 use tracing::trace;
 
 /// Close code for a dialer that showed the cert of a separate key no record here has. It dials
-/// again showing only the cert of its PeerId key.
+/// again showing only the cert of its PeerId key, or first the cert of its new separate key if
+/// its key changed during the dial.
 pub(crate) const NO_RECORD_FOR_KEY: quinn::VarInt = quinn::VarInt::from_u32(1);
 
 #[derive(Clone)]
@@ -149,6 +150,12 @@ impl Connection {
     pub fn close(&self) {
         trace!("Closing Connection");
         self.inner.close(0_u32.into(), b"connection closed")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_for_no_record_for_key(&self) {
+        self.inner
+            .close(NO_RECORD_FOR_KEY, b"no record for this key")
     }
 
     /// Accept the next incoming uni-directional stream

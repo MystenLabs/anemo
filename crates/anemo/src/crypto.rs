@@ -120,7 +120,7 @@ impl CertVerifier {
     /// still gets the cert of the peer's PeerId key, which it takes.
     fn schemes(&self, expected: Option<&PeerId>) -> Vec<rustls::SignatureScheme> {
         let records = match expected {
-            Some(peer_id) => self.known_peers.recorded_key(peer_id).is_some(),
+            Some(peer_id) => self.known_peers.has_recorded_key(peer_id),
             None => self.known_peers.has_auth_key_besides(&self.peer_id),
         };
         let algorithms = if records {
